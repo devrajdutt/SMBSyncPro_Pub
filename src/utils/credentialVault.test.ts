@@ -222,3 +222,59 @@ test('decryptDriveWithSealedMasterKey unseals password only when enabled, verifi
   assert.match(bridgeErrRes.error || '', /Keystore invalidated/i);
 });
 
+test('v2 drive password envelopes bind to driveId, host, port, and share', async () => {
+  const { masterKeyBytes } = await initializeCredentialVault('482910');
+  const drive = SAMPLE_DRIVES[0];
+  const env = await encryptDrivePassword('BoundSecret!9', masterKeyBytes, drive);
+
+  assert.equal(env.v, 2);
+  assert.equal(await decryptDrivePassword(env, masterKeyBytes, drive), 'BoundSecret!9');
+
+  // Changing host, port, share, or id must fail decryption
+  await assert.rejects(() =>
+    decryptDrivePassword(env, masterKeyBytes, { ...drive, id: 'smb-other' })
+  );
+  await assert.rejects(() =>
+    decryptDrivePassword(env, masterKeyBytes, { ...drive, host: '10.0.0.99' })
+  );
+  await assert.rejects(() =>
+    decryptDrivePassword(env, masterKeyBytes, { ...drive, port: 4450 })
+  );
+  await assert.rejects(() =>
+    decryptDrivePassword(env, masterKeyBytes, { ...drive, share: 'OtherShare' })
+  );
+});
+
+test('migrateLegacyEncryptedDrives upgrades v1 envelopes to v2 after PIN unlock', async () => {
+  const { migrateLegacyEncryptedDrives } = await import('./credentialVault');
+  const { masterKeyBytes } = await initializeCredentialVault('482910');
+  const drive = SAMPLE_DRIVES[0];
+
+  // Encrypt explicitly as legacy v1 (driveId-only binding)
+  const legacyEnv = await encryptDrivePassword('LegacyPw#123', masterKeyBytes, drive.id);
+  assert.equal(legacyEnv.v, 1);
+
+  const legacyDrive: SMBDriveConfig = {
+    ...drive,
+    password: undefined,
+    hasPassword: true,
+    encryptedPassword: legacyEnv,
+  };
+
+  // Legacy v1 still decrypts with full drive binding
+  assert.equal(await decryptDrivePassword(legacyEnv, masterKeyBytes, legacyDrive), 'LegacyPw#123');
+
+  const { drives: migrated, migratedCount } = await migrateLegacyEncryptedDrives(
+    [legacyDrive, SAMPLE_DRIVES[1]],
+    masterKeyBytes
+  );
+  assert.equal(migratedCount, 1);
+  assert.equal(migrated[0].encryptedPassword?.v, 2);
+  assert.equal(await decryptDrivePassword(migrated[0].encryptedPassword!, masterKeyBytes, migrated[0]), 'LegacyPw#123');
+  await assert.rejects(() =>
+    decryptDrivePassword(migrated[0].encryptedPassword!, masterKeyBytes, {
+      ...migrated[0],
+      host: 'evil.example.com',
+    })
+  );
+});

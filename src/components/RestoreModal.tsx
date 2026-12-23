@@ -80,6 +80,8 @@ export const RestoreModal: React.FC<RestoreModalProps> = ({ isOpen, onClose }) =
   const [isRestoringSnapshot, setIsRestoringSnapshot] = useState<boolean>(false);
   const [snapshotOutcome, setSnapshotOutcome] = useState<PhoneSystemSnapshotRestoreResult | null>(null);
   const [showAppsList, setShowAppsList] = useState<boolean>(false);
+  const [snapshotRequiresPassword, setSnapshotRequiresPassword] = useState<boolean>(false);
+  const [snapshotPassword, setSnapshotPassword] = useState<string>('');
 
   const isNativeAndroid = isRealSmbBridgeAvailable();
 
@@ -155,12 +157,14 @@ export const RestoreModal: React.FC<RestoreModalProps> = ({ isOpen, onClose }) =
       setSelectedContainerId(discovered[0].id);
       if (discovered[0].snapshotJsonSharePath && isNativeAndroid) {
         setIsLoadingSnapshot(true);
+        setSnapshotRequiresPassword(false);
         const snapRes = await inspectRemoteSnapshot(selectedDrive.id, discovered[0].snapshotJsonSharePath);
         setIsLoadingSnapshot(false);
         if (snapRes.success && snapRes.summary) {
           setSnapshotSummary(snapRes.summary);
-        } else if (snapRes.error) {
-          setSnapshotError(snapRes.error);
+        } else {
+          setSnapshotRequiresPassword(Boolean(snapRes.requiresPassword));
+          if (snapRes.error) setSnapshotError(snapRes.error);
         }
       }
     } else {
@@ -174,6 +178,8 @@ export const RestoreModal: React.FC<RestoreModalProps> = ({ isOpen, onClose }) =
     setSnapshotOutcome(null);
     setSnapshotSummary(null);
     setSnapshotError(null);
+    setSnapshotRequiresPassword(false);
+    setSnapshotPassword('');
 
     if (container.snapshotJsonSharePath && selectedDrive && isNativeAndroid) {
       setIsLoadingSnapshot(true);
@@ -181,9 +187,29 @@ export const RestoreModal: React.FC<RestoreModalProps> = ({ isOpen, onClose }) =
       setIsLoadingSnapshot(false);
       if (snapRes.success && snapRes.summary) {
         setSnapshotSummary(snapRes.summary);
-      } else if (snapRes.error) {
-        setSnapshotError(snapRes.error);
+      } else {
+        setSnapshotRequiresPassword(Boolean(snapRes.requiresPassword));
+        if (snapRes.error) setSnapshotError(snapRes.error);
       }
+    }
+  };
+
+  const handleUnlockEncryptedSnapshot = async () => {
+    if (!selectedDrive || !activeContainer?.snapshotJsonSharePath) return;
+    setIsLoadingSnapshot(true);
+    setSnapshotError(null);
+    const snapRes = await inspectRemoteSnapshot(
+      selectedDrive.id,
+      activeContainer.snapshotJsonSharePath,
+      snapshotPassword
+    );
+    setIsLoadingSnapshot(false);
+    if (snapRes.success && snapRes.summary) {
+      setSnapshotSummary(snapRes.summary);
+      setSnapshotRequiresPassword(false);
+    } else {
+      setSnapshotRequiresPassword(Boolean(snapRes.requiresPassword));
+      setSnapshotError(snapRes.error || 'Could not decrypt snapshot.');
     }
   };
 
@@ -210,6 +236,7 @@ export const RestoreModal: React.FC<RestoreModalProps> = ({ isOpen, onClose }) =
       restoreCallLogs: restoreCallLogsOpt,
       restoreSystemSettings: restoreSettingsOpt,
       exportSmsArchive: exportSmsOpt,
+      ...(snapshotPassword.trim() ? { decryptionPassword: snapshotPassword.trim() } : {}),
     });
     setIsRestoringSnapshot(false);
     setSnapshotOutcome(res);
@@ -634,6 +661,30 @@ export const RestoreModal: React.FC<RestoreModalProps> = ({ isOpen, onClose }) =
                       <p className="text-slate-400">
                         Select a <span className="font-mono text-slate-200">Full_Backup_*</span> folder created with v2.5.17+ to restore Contacts, Call Logs, System Settings, SMS archives, and see your Installed Apps list.
                       </p>
+                    </div>
+                  ) : snapshotRequiresPassword ? (
+                    <div className="p-4 rounded-xl bg-amber-950/30 border border-amber-500/40 text-xs space-y-3">
+                      <p className="font-semibold text-amber-200">Encrypted Phone Snapshot</p>
+                      <p className="text-slate-300">
+                        {snapshotError || 'Enter the password used when this snapshot was created to inspect and restore it.'}
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="password"
+                          value={snapshotPassword}
+                          onChange={(e) => setSnapshotPassword(e.target.value)}
+                          placeholder="Snapshot decryption password"
+                          className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white placeholder-slate-500 text-xs focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleUnlockEncryptedSnapshot}
+                          disabled={!snapshotPassword.trim()}
+                          className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold disabled:opacity-50"
+                        >
+                          Unlock Snapshot
+                        </button>
+                      </div>
                     </div>
                   ) : snapshotError ? (
                     <div className="p-4 rounded-xl bg-rose-950/35 border border-rose-500/30 text-xs text-rose-200">

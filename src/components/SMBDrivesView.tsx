@@ -79,6 +79,7 @@ export const SMBDrivesView: React.FC = () => {
   const [password, setPassword] = useState<string>('');
   const [isGuest, setIsGuest] = useState<boolean>(false);
   const [smbDialect, setSmbDialect] = useState<'SMB 3.1.1' | 'SMB 3.0' | 'SMB 2.1'>('SMB 3.1.1');
+  const [allowUnencryptedSmb, setAllowUnencryptedSmb] = useState<boolean>(false);
 
   const openAddDriveModal = () => {
     setEditingDriveId(null);
@@ -92,6 +93,7 @@ export const SMBDrivesView: React.FC = () => {
     setPassword('');
     setIsGuest(false);
     setSmbDialect('SMB 3.1.1');
+    setAllowUnencryptedSmb(false);
     setShowModalPassword(false);
     setModalError(null);
     setIsDriveModalOpen(true);
@@ -113,6 +115,7 @@ export const SMBDrivesView: React.FC = () => {
     );
     setIsGuest(drive.isGuest);
     setSmbDialect(drive.smbDialect);
+    setAllowUnencryptedSmb(Boolean(drive.allowUnencryptedSmb));
     setShowModalPassword(false);
     setModalError(null);
     setIsDriveModalOpen(true);
@@ -234,6 +237,7 @@ export const SMBDrivesView: React.FC = () => {
           password: isGuest ? '' : password,
           isGuest,
           smbDialect,
+          allowUnencryptedSmb,
         });
         if (testResult?.id === editingDriveId) {
           setTestResult(null);
@@ -250,6 +254,7 @@ export const SMBDrivesView: React.FC = () => {
           password: isGuest ? '' : password,
           isGuest,
           smbDialect,
+          allowUnencryptedSmb,
           connected: false,
           latencyMs: 0,
           totalSpaceBytes: 2 * 1024 * 1024 * 1024 * 1024,
@@ -757,14 +762,43 @@ export const SMBDrivesView: React.FC = () => {
                     onChange={e => setSmbDialect(e.target.value as any)}
                     className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-cyan-400"
                   >
-                    <option value="SMB 3.1.1">SMB 3.1.1 (Windows 11/10, Modern NAS - AES-128-GCM)</option>
-                    <option value="SMB 3.0">SMB 3.0 (Windows Server 2012)</option>
-                    <option value="SMB 2.1">SMB 2.1 (Legacy Compatibility)</option>
+                    <option value="SMB 3.1.1">SMB 3.1.1 (Encrypted - Windows 11/10, Modern NAS)</option>
+                    <option value="SMB 3.0">SMB 3.0 (Encrypted - Windows Server 2012+)</option>
+                    <option value="SMB 2.1">SMB 2.1 (Requires unencrypted opt-out below)</option>
                   </select>
                 </div>
               </div>
 
-              <div className="pt-2">
+              <div className="pt-1 space-y-2">
+                <label className="flex items-start space-x-2 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allowUnencryptedSmb}
+                    onChange={e => setAllowUnencryptedSmb(e.target.checked)}
+                    className="rounded text-amber-500 focus:ring-0 mt-0.5"
+                  />
+                  <span>
+                    Allow unencrypted SMB (legacy servers / SMB 2.1)
+                  </span>
+                </label>
+                {allowUnencryptedSmb || smbDialect === 'SMB 2.1' ? (
+                  <div className="p-2 rounded-lg bg-amber-950/40 border border-amber-500/40 text-amber-200 text-[11px] flex items-start space-x-2">
+                    <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      {allowUnencryptedSmb
+                        ? 'SMB 3 encryption is disabled for this drive. SMB signing stays required, but file contents are not SMB-encrypted unless tunneled over Tailscale.'
+                        : 'SMB 2.1 cannot encrypt traffic. Turn on "Allow unencrypted SMB" above if your server requires SMB 2.1, or switch back to SMB 3.1.1.'}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-emerald-300/90 flex items-center space-x-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>SMB signing &amp; SMB 3 transport encryption required (SMB 2.0.2 disabled).</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-1">
                 <label className="flex items-center space-x-2 text-slate-300 cursor-pointer">
                   <input
                     type="checkbox"

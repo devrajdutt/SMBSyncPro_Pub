@@ -382,3 +382,41 @@ test('syncEngine skips large/uncached SMB files with matching path & exact size 
   assert.equal(strictOps[0].type, 'CONFLICT');
 });
 
+test('evaluateMirrorDeleteSafety pauses Mirror jobs deleting over 10% of remote files', async () => {
+  const { evaluateMirrorDeleteSafety } = await import('./syncEngine');
+
+  assert.equal(evaluateMirrorDeleteSafety(0, 10).exceedsThreshold, false);
+  assert.equal(evaluateMirrorDeleteSafety(1, 10).exceedsThreshold, false); // exactly 10% allowed
+  assert.equal(evaluateMirrorDeleteSafety(2, 10).exceedsThreshold, true); // 20% blocked
+  assert.equal(evaluateMirrorDeleteSafety(2, 10).percentLabel, '20%');
+  assert.equal(evaluateMirrorDeleteSafety(1, 5).exceedsThreshold, true);
+  assert.equal(evaluateMirrorDeleteSafety(0, 0).exceedsThreshold, false);
+});
+
+test('buildUniqueTrashRelativePath preserves folders, appends UTC timestamp, and avoids collisions', async () => {
+  const { buildUniqueTrashRelativePath } = await import('./syncEngine');
+  const ts = Date.UTC(2026, 11, 23, 14, 5, 9);
+
+  const p1 = buildUniqueTrashRelativePath('/DCIM/Camera/IMG_001.jpg', ts);
+  assert.equal(p1, '.smb_trash/DCIM/Camera/IMG_001.20261223T140509Z.jpg');
+
+  const existing = new Set([p1]);
+  const p2 = buildUniqueTrashRelativePath('DCIM\\Camera\\IMG_001.jpg', ts, existing);
+  assert.equal(p2, '.smb_trash/DCIM/Camera/IMG_001.20261223T140509Z_1.jpg');
+
+  const rootFile = buildUniqueTrashRelativePath('README', ts);
+  assert.equal(rootFile, '.smb_trash/README.20261223T140509Z');
+});
+
+test('parseTrustedWifiSsids and isWifiTrusted restrict background sync to listed SSIDs', async () => {
+  const { parseTrustedWifiSsids, isWifiTrusted } = await import('./syncEngine');
+
+  assert.deepEqual(parseTrustedWifiSsids(' "HomeWiFi" , Office5G\nhomewifi '), ['HomeWiFi', 'Office5G']);
+  // Empty list allows any Wi-Fi network
+  assert.equal(isWifiTrusted('CoffeeShop', []), true);
+  // Non-empty list enforces case-insensitive exact match
+  assert.equal(isWifiTrusted('"homewifi"', ['HomeWiFi', 'Office5G']), true);
+  assert.equal(isWifiTrusted('CoffeeShop', ['HomeWiFi', 'Office5G']), false);
+  assert.equal(isWifiTrusted('<unknown ssid>', ['HomeWiFi']), false);
+  assert.equal(isWifiTrusted(null, ['HomeWiFi']), false);
+});

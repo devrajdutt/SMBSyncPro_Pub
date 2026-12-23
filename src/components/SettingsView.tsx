@@ -87,6 +87,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     rescheduleBackgroundSyncNow,
     openBatteryOptimizationSettingsNow,
     openExactAlarmSettingsNow,
+    snapshotEncryptionPassword,
+    setSnapshotEncryptionPassword,
   } = useSync();
 
   const phoneBackupOpts = settings.phoneBackupOptions || DEFAULT_PHONE_BACKUP_OPTIONS;
@@ -528,6 +530,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </label>
         </div>
 
+        <div className="p-3.5 rounded-xl bg-slate-900/70 border border-slate-700/70 space-y-2.5 text-xs">
+          <label className="flex items-center justify-between cursor-pointer gap-3">
+            <div>
+              <span className="font-semibold text-white block">Encrypt Phone Snapshot (AES-256-GCM)</span>
+              <span className="text-[11px] text-slate-400">
+                Password-protects Phone_System_Snapshot.json using PBKDF2-SHA256 (250k rounds) before upload.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(phoneBackupOpts.encryptSnapshot)}
+              onChange={(e) => {
+                updatePhoneBackupOpt({ encryptSnapshot: e.target.checked });
+                if (!e.target.checked) setSnapshotEncryptionPassword('');
+              }}
+              className="w-4 h-4 rounded text-cyan-500 shrink-0"
+            />
+          </label>
+          {phoneBackupOpts.encryptSnapshot && (
+            <div className="space-y-1.5 pt-1">
+              <label className="block text-[11px] font-semibold text-slate-300">
+                Snapshot Encryption Password (session memory only — never saved to disk)
+              </label>
+              <input
+                type="password"
+                value={snapshotEncryptionPassword}
+                onChange={(e) => setSnapshotEncryptionPassword(e.target.value)}
+                placeholder="Minimum 6 characters"
+                autoComplete="new-password"
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white placeholder-slate-500 text-xs focus:outline-none focus:ring-2 focus:ring-cyan-500"
+              />
+              {snapshotEncryptionPassword.length > 0 && snapshotEncryptionPassword.trim().length < 6 && (
+                <p className="text-[11px] text-amber-300">Enter at least 6 characters.</p>
+              )}
+              <p className="text-[11px] text-slate-400">
+                Note: Keep this password safe. If forgotten, encrypted snapshots cannot be recovered.
+              </p>
+            </div>
+          )}
+        </div>
+
         <p className="text-[11px] text-slate-400 leading-relaxed bg-slate-900/50 border border-slate-700/60 rounded-xl p-3">
           <strong className="text-slate-200">Android Platform Scope Note:</strong> Standard non-rooted Android isolates each installed app&apos;s private internal sandbox (<span className="font-mono text-slate-300">/data/data/&lt;package&gt;</span>), so SMB SyncPro cannot read or restore logins or databases owned by third-party apps. Photos, documents, Contacts, SMS, Call Logs, safe System Settings, and app inventories/APKs are backed up directly and honestly.
         </p>
@@ -880,6 +923,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <span className="text-[11px] text-slate-400">Conserves battery life during daytime</span>
               </div>
             </label>
+          </div>
+
+          <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-700/60 space-y-1.5">
+            <label htmlFor="trusted-wifi-ssids-input" className="font-semibold text-white block text-xs">
+              Trusted Wi-Fi Networks for Background Jobs (Optional)
+            </label>
+            <input
+              id="trusted-wifi-ssids-input"
+              type="text"
+              value={(settings.trustedWifiSsids || []).join(', ')}
+              onChange={e => {
+                const list = e.target.value
+                  .split(',')
+                  .map(s => s.trim())
+                  .filter(Boolean);
+                updateSettings({ trustedWifiSsids: list });
+              }}
+              placeholder="e.g. HomeWiFi, Office-5G (leave blank to allow any Wi-Fi)"
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
+            />
+            <p className="text-[11px] text-slate-400 leading-snug">
+              Comma-separated Wi-Fi network names allowed for unattended background syncs. Android requires Location permission to read the connected SSID; leave blank if you use Tailscale or trust any Wi-Fi.
+            </p>
           </div>
 
           {/* Interactive Network Drop Simulator Toggle */}

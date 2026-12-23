@@ -285,19 +285,36 @@ export async function changeCredentialVaultPin(
   };
 }
 
+export interface DriveCredentialBinding {
+  id: string;
+  host: string;
+  port?: number;
+  share: string;
+}
+
+export function buildDriveCredentialAadV2(drive: DriveCredentialBinding): string {
+  const id = (drive.id || '').trim();
+  const host = (drive.host || '').trim().toLowerCase();
+  const port = drive.port && drive.port > 0 ? Math.floor(drive.port) : 445;
+  const share = (drive.share || '').trim().toLowerCase();
+  return `SMB_DRIVE_CRED_V2:${id}|${host}|${port}|${share}`;
+}
+
 export async function encryptDrivePassword(
   plaintext: string,
   masterKeyBytes: Uint8Array,
-  driveId: string
+  driveOrId: DriveCredentialBinding | string
 ): Promise<EncryptedSecretEnvelope> {
   const key = await importRawAesKey(masterKeyBytes, ['encrypt']);
+  const isV2 = typeof driveOrId !== 'string';
+  const aad = isV2 ? buildDriveCredentialAadV2(driveOrId) : `SMB_DRIVE_CRED:${driveOrId}`;
   const encrypted = await aesGcmEncrypt(
     key,
     new TextEncoder().encode(plaintext),
-    `SMB_DRIVE_CRED:${driveId}`
+    aad
   );
   return {
-    v: 1,
+    v: isV2 ? 2 : 1,
     alg: 'AES-256-GCM',
     iv: encrypted.iv,
     ciphertext: encrypted.ciphertext,
@@ -307,17 +324,27 @@ export async function encryptDrivePassword(
 export async function decryptDrivePassword(
   envelope: EncryptedSecretEnvelope,
   masterKeyBytes: Uint8Array,
-  driveId: string
+  driveOrId: DriveCredentialBinding | string
 ): Promise<string> {
-  if (!envelope || envelope.alg !== 'AES-256-GCM' || envelope.v !== 1) {
+  if (!envelope || envelope.alg !== 'AES-256-GCM' || (envelope.v !== 1 && envelope.v !== 2)) {
     throw new Error('Unsupported encrypted credential format.');
   }
   const key = await importRawAesKey(masterKeyBytes, ['decrypt']);
+  let aad: string;
+  if (envelope.v === 2) {
+    if (typeof driveOrId === 'string') {
+      throw new Error('Drive host, port, and share are required to decrypt v2 credentials.');
+    }
+    aad = buildDriveCredentialAadV2(driveOrId);
+  } else {
+    const driveId = typeof driveOrId === 'string' ? driveOrId : driveOrId.id;
+    aad = `SMB_DRIVE_CRED:${driveId}`;
+  }
   const plainBytes = await aesGcmDecrypt(
     key,
     envelope.iv,
     envelope.ciphertext,
-    `SMB_DRIVE_CRED:${driveId}`
+    aad
   );
   return new TextDecoder().decode(plainBytes);
 }
@@ -372,7 +399,7 @@ export async function encryptDrivesWithMasterKey(
         : drive.password;
 
     if (typeof candidatePlain === 'string' && candidatePlain.length > 0) {
-      const encryptedPassword = await encryptDrivePassword(candidatePlain, masterKeyBytes, drive.id);
+      const encryptedPassword = await encryptDrivePassword(candidatePlain, masterKeyBytes, drive);
       const { password: _omitted, ...rest } = drive;
       updated.push({
         ...rest,
@@ -401,6 +428,35 @@ export async function encryptDrivesWithMasterKey(
   return updated;
 }
 
+/**
+ * Migrates legacy v1 (driveId-only) encrypted drive passwords to v2
+ * (bound to driveId, host, port, and share). Call ONLY after the user unlocks with their PIN.
+ */
+export async function migrateLegacyEncryptedDrives(
+  drives: SMBDriveConfig[],
+  masterKeyBytes: Uint8Array
+): Promise<{ drives: SMBDriveConfig[]; migratedCount: number }> {
+  let migratedCount = 0;
+  const updated: SMBDriveConfig[] = [];
+  for (const drive of drives) {
+    if (drive.isGuest || !drive.encryptedPassword || drive.encryptedPassword.v !== 1) {
+      updated.push(drive);
+      continue;
+    }
+    try {
+      const plaintext = await decryptDrivePassword(drive.encryptedPassword, masterKeyBytes, drive);
+      const reencrypted = await encryptDrivePassword(plaintext, masterKeyBytes, drive);
+      const { password: _omitted, ...rest } = drive;
+      updated.push({ ...rest, hasPassword: true, encryptedPassword: reencrypted });
+      migratedCount++;
+    } catch {
+      // Leave unreadable legacy envelope untouched so user can re-enter it manually
+      updated.push(drive);
+    }
+  }
+  return { drives: updated, migratedCount };
+}
+
 export async function decryptDrivePasswordsMap(
   drives: SMBDriveConfig[],
   masterKeyBytes: Uint8Array
@@ -410,9 +466,9 @@ export async function decryptDrivePasswordsMap(
     if (drive.isGuest) continue;
     if (drive.encryptedPassword) {
       try {
-        map[drive.id] = await decryptDrivePassword(drive.encryptedPassword, masterKeyBytes, drive.id);
+        map[drive.id] = await decryptDrivePassword(drive.encryptedPassword, masterKeyBytes, drive);
       } catch {
-        // Leave unreadable if tampered
+        // Leave unreadable if tampered or host/port/share mismatch
       }
     } else if (drive.password) {
       map[drive.id] = drive.password;
@@ -647,7 +703,7 @@ export async function decryptDriveWithSealedMasterKey(
     const password = await decryptDrivePassword(
       drive.encryptedPassword,
       unsealed.masterKeyBytes,
-      drive.id
+      drive
     );
     return { ok: true, password, usedKeystore: true };
   } catch {

@@ -412,18 +412,16 @@ export const VaultSecurityPanel: React.FC = () => {
                 : 'bg-slate-800 text-slate-300 border-slate-700'
             }`}
           >
-            {persistentStorageInfo.activeBackend === 'android_external_documents'
-              ? 'Android Shared Documents Active'
-              : persistentStorageInfo.activeBackend === 'android_internal_mirror'
-              ? 'Android App Files + Prefs Active'
+            {persistentStorageInfo.activeBackend === 'android_internal_mirror'
+              ? 'Android App-Private Storage Active'
               : 'Web Browser Local Storage'}
           </span>
         </div>
 
         <p className="text-[11px] text-slate-400 leading-relaxed">
           {persistentStorageInfo.isNativeAndroid
-            ? 'Drives, encrypted vault keys, sync schedules, and policies automatically persist in fixed on-device Android storage so updating the APK keeps all your configuration intact.'
-            : 'Inside the compiled Android APK, settings automatically persist to shared Android Documents storage (/Documents/SMBSyncPro/smbsyncpro_config.json) plus app-private files & SharedPreferences so APK updates never wipe your setup.'}
+            ? 'Drives, encrypted Vault metadata, sync schedules, and policies stay strictly inside app-private Android storage (files & SharedPreferences). Any legacy shared /Documents/SMBSyncPro/smbsyncpro_config.json file is automatically removed.'
+            : 'Inside the compiled Android APK, configuration stays strictly in app-private storage (files & SharedPreferences)—never written to shared /Documents/ storage—so other apps cannot read Vault metadata or drive details.'}
         </p>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-[11px] bg-slate-950/70 p-2.5 rounded-lg border border-slate-800">

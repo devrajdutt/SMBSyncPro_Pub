@@ -372,19 +372,16 @@ export function queryPersistentStorageInfo(): PersistentStorageInfo {
     try {
       const raw = bridge.getPersistentStorageInfo();
       const parsed = JSON.parse(raw);
-      const externalWritable = Boolean(parsed.externalWritable);
       return {
         isNativeAndroid: true,
-        primaryPath: parsed.publicPath || DEFAULT_ANDROID_PUBLIC_CONFIG_PATH,
-        fallbackPath: parsed.internalPath || 'files/smbsyncpro_config.json',
-        externalWritable,
+        primaryPath: parsed.internalPath || 'files/smbsyncpro_config.json',
+        fallbackPath: 'SharedPreferences (app-private)',
+        externalWritable: false,
         hasSavedSnapshot: Boolean(parsed.hasSavedSnapshot),
         savedBytes: Number(parsed.savedBytes) || 0,
         lastSavedAt: parsed.lastSavedAt ? Number(parsed.lastSavedAt) : undefined,
-        activeBackend: externalWritable
-          ? 'android_external_documents'
-          : 'android_internal_mirror',
-        needsStoragePermission: Boolean(parsed.needsStoragePermission),
+        activeBackend: 'android_internal_mirror',
+        needsStoragePermission: false,
       };
     } catch {
       // Fall through to native defaults

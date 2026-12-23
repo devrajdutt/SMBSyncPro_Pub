@@ -384,3 +384,122 @@ export function isJobDue(job: import('../types/sync').SyncJob, currentTime = Dat
   return currentTime >= job.nextRunTime;
 }
 
+export const MIRROR_DELETE_CONFIRM_THRESHOLD = 0.1;
+
+export interface MirrorDeleteSafetyResult {
+  deleteCount: number;
+  totalRemoteCount: number;
+  deleteRatio: number;
+  exceedsThreshold: boolean;
+  percentLabel: string;
+}
+
+/**
+ * Evaluates whether a Mirror sync would delete more than 10% of existing remote files.
+ */
+export function evaluateMirrorDeleteSafety(
+  deleteCount: number,
+  totalRemoteCount: number,
+  threshold = MIRROR_DELETE_CONFIRM_THRESHOLD
+): MirrorDeleteSafetyResult {
+  const safeDelete = Math.max(0, deleteCount);
+  const safeTotal = Math.max(0, totalRemoteCount);
+  if (safeTotal === 0 || safeDelete === 0) {
+    return {
+      deleteCount: safeDelete,
+      totalRemoteCount: safeTotal,
+      deleteRatio: 0,
+      exceedsThreshold: false,
+      percentLabel: '0%',
+    };
+  }
+  const ratio = safeDelete / safeTotal;
+  return {
+    deleteCount: safeDelete,
+    totalRemoteCount: safeTotal,
+    deleteRatio: ratio,
+    exceedsThreshold: ratio > threshold,
+    percentLabel: `${Math.round(ratio * 100)}%`,
+  };
+}
+
+function formatUtcTrashTimestamp(timestampMs: number): string {
+  const d = new Date(timestampMs);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}` +
+    `T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`
+  );
+}
+
+/**
+ * Builds a collision-free .smb_trash path preserving original folder structure and appending a UTC timestamp.
+ * Matches NativeCore.buildUniqueTrashPath behavior on Android.
+ */
+export function buildUniqueTrashRelativePath(
+  relativePath: string,
+  timestampMs = Date.now(),
+  existingPaths?: ReadonlySet<string>
+): string {
+  const clean = relativePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const parts = clean.split('/').filter(Boolean);
+  if (parts.length === 0) {
+    parts.push('item');
+  }
+  const fileName = parts.pop() as string;
+  const dirPrefix = parts.join('/');
+  const dotIdx = fileName.lastIndexOf('.');
+  const baseName = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
+  const ext = dotIdx > 0 ? fileName.slice(dotIdx) : '';
+  const stamp = formatUtcTrashTimestamp(timestampMs);
+
+  const buildCandidate = (suffix: number) => {
+    const stampedName =
+      suffix === 0 ? `${baseName}.${stamp}${ext}` : `${baseName}.${stamp}_${suffix}${ext}`;
+    return dirPrefix ? `.smb_trash/${dirPrefix}/${stampedName}` : `.smb_trash/${stampedName}`;
+  };
+
+  let candidate = buildCandidate(0);
+  if (existingPaths) {
+    let counter = 1;
+    while (existingPaths.has(candidate) || existingPaths.has(candidate.toLowerCase())) {
+      candidate = buildCandidate(counter++);
+    }
+  }
+  return candidate;
+}
+
+/**
+ * Parses a comma- or newline-separated list of Wi-Fi SSIDs, stripping surrounding quotes and duplicates.
+ */
+export function parseTrustedWifiSsids(raw: string | string[] | undefined): string[] {
+  const items = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/[,\n]/) : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const cleaned = item.trim().replace(/^"+|"+$/g, '').trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+/**
+ * Checks whether the current Wi-Fi SSID is allowed for background sync jobs.
+ * An empty trusted list allows any Wi-Fi network.
+ */
+export function isWifiTrusted(
+  currentSsid: string | null | undefined,
+  trustedSsids: string[] | undefined
+): boolean {
+  const normalizedList = parseTrustedWifiSsids(trustedSsids);
+  if (normalizedList.length === 0) return true;
+  if (!currentSsid) return false;
+  const cleanedCurrent = currentSsid.trim().replace(/^"+|"+$/g, '').trim();
+  if (!cleanedCurrent || cleanedCurrent === '<unknown ssid>') return false;
+  const lower = cleanedCurrent.toLowerCase();
+  return normalizedList.some(ssid => ssid.toLowerCase() === lower);
+}

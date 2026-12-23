@@ -25,8 +25,13 @@ class VaultAadParityTests(unittest.TestCase):
 
         self.assertIn(f'kcCipher.updateAAD("{ts_keycheck_aad}".getBytes(StandardCharsets.UTF_8))', java_src)
         self.assertIn(f'if (!"{ts_keycheck_plain}".equals(checkPlain))', java_src)
+        # Legacy v1 AAD kept only for migrating/decrypting existing v1 envelopes
         self.assertIn('`SMB_DRIVE_CRED:${driveId}`', ts_src)
-        self.assertIn('pwCipher.updateAAD(("SMB_DRIVE_CRED:" + driveId).getBytes(StandardCharsets.UTF_8))', java_src)
+        self.assertIn('"SMB_DRIVE_CRED:" + driveId', java_src)
+        # v2 AAD binds driveId, host, port, and share identically on TS and Android
+        self.assertIn('SMB_DRIVE_CRED_V2:', ts_src)
+        self.assertIn('SMB_DRIVE_CRED_V2:', java_src)
+        self.assertIn('encEnv.optInt("v", 1)', java_src)
         self.assertNotIn('SMB_SYNCPRO_KEYCHECK_V1', java_src)
 
 

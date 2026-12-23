@@ -88,7 +88,7 @@ export interface MediaVaultSummary {
 }
 
 export interface EncryptedSecretEnvelope {
-  v: 1;
+  v: 1 | 2;
   alg: 'AES-256-GCM';
   iv: string; // Base64 12-byte random IV
   ciphertext: string; // Base64 ciphertext + GCM tag
@@ -143,6 +143,8 @@ export interface SMBDriveConfig {
   encryptedPassword?: EncryptedSecretEnvelope;
   isGuest: boolean;
   smbDialect: 'SMB 3.1.1' | 'SMB 3.0' | 'SMB 2.1';
+  /** Explicit per-drive opt-out from required SMB 3 encryption (for legacy NAS/SMB 2.1 shares). SMB signing remains required. */
+  allowUnencryptedSmb?: boolean;
   connected: boolean;
   latencyMs: number;
   totalSpaceBytes: number;
@@ -193,6 +195,8 @@ export interface SyncSettings {
   retryDelaySeconds: number;
   syncOnWifiOnly: boolean;
   wifiSsid: string;
+  /** Optional allowlist of Wi-Fi network names (SSIDs) permitted for unattended background sync jobs. */
+  trustedWifiSsids?: string[];
   syncOnChargingOnly: boolean;
   backgroundSyncEnabled: boolean;
   backgroundIntervalMinutes: number;
@@ -222,6 +226,7 @@ export interface PhoneBackupOptions {
   includeSystemSettings: boolean;
   includeAppInventory: boolean;
   includeUserApks: boolean;
+  encryptSnapshot?: boolean;
 }
 
 export interface ScanDiagnostics {

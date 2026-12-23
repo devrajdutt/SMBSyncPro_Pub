@@ -39,7 +39,12 @@ import {
   formatBytes,
   calculateNextRunTime,
   isJobDue,
+  evaluateMirrorDeleteSafety,
 } from '../utils/syncEngine';
+import {
+  decryptPhoneSnapshot,
+  isEncryptedPhoneSnapshot,
+} from '../utils/phoneSnapshotCrypto';
 import {
   computeSHA256,
   generateDeterministicHash,
@@ -65,6 +70,7 @@ import {
   encryptDrivesWithMasterKey,
   getAndroidKeystoreStatus,
   initializeCredentialVault,
+  migrateLegacyEncryptedDrives,
   sanitizeVaultMetaForBackup,
   sealMasterKeyWithAndroidKeystore,
   stripPlaintextPasswordsForStorage,
@@ -194,6 +200,7 @@ export interface StartSyncOverrides {
   tailscalePolicy?: TailscalePolicy;
   jobId?: string;
   jobName?: string;
+  confirmLargeMirrorDelete?: boolean;
 }
 
 interface ConflictPromptData {
@@ -387,10 +394,18 @@ interface SyncContextType {
     entries: NativeSmbRemoteEntry[];
     error?: string;
   }>;
+  snapshotEncryptionPassword: string;
+  setSnapshotEncryptionPassword: (password: string) => void;
   inspectRemoteSnapshot: (
     driveId: string,
-    snapshotSharePath: string
-  ) => Promise<{ success: boolean; summary?: PhoneSystemSnapshotSummary; error?: string }>;
+    snapshotSharePath: string,
+    snapshotPassword?: string
+  ) => Promise<{
+    success: boolean;
+    summary?: PhoneSystemSnapshotSummary;
+    requiresPassword?: boolean;
+    error?: string;
+  }>;
   restoreFilesFromSmb: (params: {
     driveId: string;
     items: RestoreCandidateItem[];
@@ -405,6 +420,7 @@ interface SyncContextType {
     restoreCallLogs: boolean;
     restoreSystemSettings: boolean;
     exportSmsArchive: boolean;
+    decryptionPassword?: string;
   }) => Promise<PhoneSystemSnapshotRestoreResult>;
 }
 
@@ -654,6 +670,12 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
   jobsRef.current = jobs;
   const settingsRef = useRef<SyncSettings>(settings);
   settingsRef.current = settings;
+  const [snapshotEncryptionPassword, setSnapshotEncryptionPasswordState] = useState<string>('');
+  const snapshotEncryptionPasswordRef = useRef<string>('');
+  const setSnapshotEncryptionPassword = (password: string) => {
+    snapshotEncryptionPasswordRef.current = password;
+    setSnapshotEncryptionPasswordState(password);
+  };
   const autoDeferredUntilRef = useRef<Record<string, number>>({});
 
   const getLastSyncError = () => lastSyncErrorRef.current;
@@ -1386,7 +1408,9 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error('Credential Vault has not been configured yet.');
     }
     const key = await unlockCredentialVaultWithPin(vaultMeta, pin);
-    const decryptedMap = await decryptDrivePasswordsMap(smbDrives, key);
+    const { drives: migratedDrives, migratedCount } = await migrateLegacyEncryptedDrives(smbDrives, key);
+    const activeDrives = migratedCount > 0 ? migratedDrives : smbDrives;
+    const decryptedMap = await decryptDrivePasswordsMap(activeDrives, key);
     if (vaultMeta.keystoreBackgroundSync) {
       const ks = getAndroidKeystoreStatus();
       if (ks.available && ks.supported && !ks.enrolled) {
@@ -1397,6 +1421,9 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     masterKeyRef.current = key;
     unlockedPasswordsRef.current = decryptedMap;
     setMasterKeyBytes(key);
+    if (migratedCount > 0) {
+      setSmbDrives(migratedDrives);
+    }
     setUnlockedDrivePasswords(decryptedMap);
   };
 
@@ -1482,7 +1509,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     if (vaultMeta && masterKeyRef.current) {
       if (!driveData.isGuest && rawPassword.length > 0) {
-        const encryptedPassword = await encryptDrivePassword(rawPassword, masterKeyRef.current, newId);
+        const encryptedPassword = await encryptDrivePassword(rawPassword, masterKeyRef.current, newDrive);
         const { password: _stripped, ...rest } = newDrive;
         newDrive = {
           ...rest,
@@ -1507,15 +1534,24 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const updateSMBDrive = async (id: string, updates: Partial<SMBDriveConfig>) => {
-    const touchesCredentials =
-      'password' in updates || 'username' in updates || 'isGuest' in updates || 'domain' in updates;
-
-    if (touchesCredentials && vaultMeta && !masterKeyRef.current) {
-      throw new Error('Credential Vault is locked. Enter your 6-10 digit PIN to modify SMB credentials.');
-    }
-
     const existing = smbDrives.find(d => d.id === id);
     if (!existing) return;
+
+    const bindingChanged =
+      ('host' in updates && (updates.host || '').trim().toLowerCase() !== (existing.host || '').trim().toLowerCase()) ||
+      ('port' in updates && (updates.port || 445) !== (existing.port || 445)) ||
+      ('share' in updates && (updates.share || '').trim().toLowerCase() !== (existing.share || '').trim().toLowerCase());
+
+    const touchesCredentials =
+      'password' in updates ||
+      'username' in updates ||
+      'isGuest' in updates ||
+      'domain' in updates ||
+      bindingChanged;
+
+    if (touchesCredentials && vaultMeta && !masterKeyRef.current) {
+      throw new Error('Credential Vault is locked. Enter your 6-10 digit PIN to modify SMB credentials or server binding.');
+    }
 
     let mergedDrive: SMBDriveConfig = { ...existing, ...updates };
 
@@ -1532,7 +1568,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const encryptedPassword = await encryptDrivePassword(
             updates.password,
             masterKeyRef.current,
-            id
+            mergedDrive
           );
           const { password: _p, ...rest } = mergedDrive;
           mergedDrive = { ...rest, hasPassword: true, encryptedPassword };
@@ -1545,6 +1581,19 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
           delete copy[id];
           unlockedPasswordsRef.current = copy;
           setUnlockedDrivePasswords(copy);
+        }
+      } else if (bindingChanged && existing.encryptedPassword) {
+        const existingPlain = unlockedPasswordsRef.current[id];
+        if (typeof existingPlain === 'string' && existingPlain.length > 0) {
+          const encryptedPassword = await encryptDrivePassword(
+            existingPlain,
+            masterKeyRef.current,
+            mergedDrive
+          );
+          const { password: _p, ...rest } = mergedDrive;
+          mergedDrive = { ...rest, hasPassword: true, encryptedPassword };
+        } else {
+          throw new Error('Re-enter the SMB password while the Vault is unlocked to bind it to the new host, port, or share.');
         }
       } else {
         const { password: _p, ...rest } = mergedDrive;
@@ -2972,8 +3021,14 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const inspectRemoteSnapshot = async (
     driveId: string,
-    snapshotSharePath: string
-  ): Promise<{ success: boolean; summary?: PhoneSystemSnapshotSummary; error?: string }> => {
+    snapshotSharePath: string,
+    snapshotPassword?: string
+  ): Promise<{
+    success: boolean;
+    summary?: PhoneSystemSnapshotSummary;
+    requiresPassword?: boolean;
+    error?: string;
+  }> => {
     const targetDrive = smbDrives.find(d => d.id === driveId) || activeDrive;
     if (!targetDrive) {
       return { success: false, error: 'Target SMB drive not found.' };
@@ -2992,7 +3047,27 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!readRes.success || !readRes.text) {
       return { success: false, error: readRes.error || 'Could not read Phone_System_Snapshot.json.' };
     }
-    const summary = parsePhoneSystemSnapshotText(readRes.text);
+    let snapshotText = readRes.text;
+    if (isEncryptedPhoneSnapshot(snapshotText)) {
+      const pass = (snapshotPassword || '').trim();
+      if (!pass) {
+        return {
+          success: false,
+          requiresPassword: true,
+          error: 'This snapshot is password-encrypted. Enter the snapshot password to view or restore it.',
+        };
+      }
+      try {
+        snapshotText = await decryptPhoneSnapshot(snapshotText, pass);
+      } catch (err) {
+        return {
+          success: false,
+          requiresPassword: true,
+          error: err instanceof Error ? err.message : 'Incorrect snapshot password.',
+        };
+      }
+    }
+    const summary = parsePhoneSystemSnapshotText(snapshotText);
     if (!summary) {
       return { success: false, error: 'Snapshot file is not valid Phone_System_Snapshot JSON.' };
     }
@@ -3189,6 +3264,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     restoreCallLogs: boolean;
     restoreSystemSettings: boolean;
     exportSmsArchive: boolean;
+    decryptionPassword?: string;
   }): Promise<PhoneSystemSnapshotRestoreResult> => {
     const targetDrive = smbDrives.find(d => d.id === params.driveId) || activeDrive;
     if (!targetDrive) {
@@ -3223,6 +3299,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       restoreCallLogs: params.restoreCallLogs,
       restoreSystemSettings: params.restoreSystemSettings,
       exportSmsArchive: params.exportSmsArchive,
+      ...(params.decryptionPassword ? { decryptionPassword: params.decryptionPassword } : {}),
     });
     if (res.success) {
       const snapshotLog: SyncLogEntry = {
@@ -3966,6 +4043,15 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ...syncScopeOptions,
       });
 
+      const plannedDeleteOps = operations.filter(o => o.type === 'DELETE_REMOTE');
+      const mirrorSafety =
+        mode === 'mirror'
+          ? evaluateMirrorDeleteSafety(plannedDeleteOps.length, scopedTargetRemote.length)
+          : null;
+      const mirrorDeletesBlocked = Boolean(
+        mirrorSafety?.exceedsThreshold && !overrides?.confirmLargeMirrorDelete
+      );
+
       const activeOps = operations.filter(o => o.type !== 'SKIP');
       const totalBytesToTransfer = activeOps.reduce(
         (sum, o) => sum + (o.type === 'UPLOAD' || o.type === 'CONFLICT' ? o.file.size : 0),
@@ -4173,6 +4259,40 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       // Handle DELETE_REMOTE (Mirror mode)
       if (op.type === 'DELETE_REMOTE') {
+        if (mirrorDeletesBlocked && mirrorSafety) {
+          const guardLog: SyncLogEntry = {
+            id: `log_mirror_guard_${Date.now()}_${i}`,
+            sessionId,
+            timestamp: Date.now(),
+            fileId: op.file.id,
+            fileName: op.file.name,
+            filePath: formatSmbUncPath(targetDrive, op.file.path),
+            fileSize: op.file.size,
+            action: 'skipped',
+            sourceChecksum: 'MIRROR_GUARD',
+            destinationChecksum: 'PRESERVED',
+            checksumVerified: true,
+            retries: 0,
+            durationMs: 0,
+            status: 'warning',
+            reason: `Mirror safety guard paused deletion: would remove ${mirrorSafety.deleteCount} of ${mirrorSafety.totalRemoteCount} remote files (${mirrorSafety.percentLabel} > 10%). Confirm explicitly before deleting.`,
+            jobName: effectiveJobName,
+            folderGroup: folderGroupLabel,
+          };
+          sessionLogs.unshift(guardLog);
+          skippedCount++;
+          setActiveSession(prev =>
+            prev
+              ? {
+                  ...prev,
+                  skippedFiles: skippedCount,
+                  logs: [guardLog, ...prev.logs].slice(0, 60),
+                }
+              : null
+          );
+          continue;
+        }
+
         setActiveSession(prev => prev ? {
           ...prev,
           currentFile: `Deleting remote mirror: ${op.file.name}`,
@@ -4723,11 +4843,15 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const snapshotDirRel = mode === 'full_backup' ? `/${backupFolderName}` : '/';
       const snapshotOpts = settingsRef.current.phoneBackupOptions || DEFAULT_SETTINGS.phoneBackupOptions!;
+      const sessionSnapshotPw = snapshotEncryptionPasswordRef.current.trim();
       const snapRes = await exportPhoneSystemSnapshotNative(
         targetDrive,
         pwCheck.password,
         snapshotDirRel,
-        snapshotOpts
+        {
+          ...snapshotOpts,
+          ...(sessionSnapshotPw ? { encryptionPassword: sessionSnapshotPw } : {}),
+        }
       );
 
       if (snapRes.success && snapRes.snapshotPath) {
@@ -5678,6 +5802,8 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         openWriteSystemSettingsNow,
         restoreProgress,
         scanDriveForRestore,
+        snapshotEncryptionPassword,
+        setSnapshotEncryptionPassword,
         inspectRemoteSnapshot,
         restoreFilesFromSmb,
         cancelRestore,

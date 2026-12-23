@@ -241,6 +241,7 @@ function serializeDrivePayload(drive: SMBDriveConfig, resolvedPassword: string |
     password: drive.isGuest ? '' : resolvedPassword || '',
     isGuest: Boolean(drive.isGuest),
     smbDialect: drive.smbDialect || 'SMB 3.1.1',
+    allowUnencryptedSmb: Boolean(drive.allowUnencryptedSmb),
   });
 }
 
@@ -1614,12 +1615,13 @@ export async function exportPhoneSystemSnapshotNative(
   drive: SMBDriveConfig,
   resolvedPassword: string | null,
   remoteDirPath: string,
-  options: Partial<import('../types/sync').PhoneBackupOptions>
+  options: Partial<import('../types/sync').PhoneBackupOptions> & { encryptionPassword?: string }
 ): Promise<{
   success: boolean;
   snapshotPath?: string;
   snapshotSha256?: string;
   snapshotBytes?: number;
+  encrypted?: boolean;
   vcfPath?: string;
   vcfSha256?: string;
   vcfBytes?: number;
@@ -1650,6 +1652,7 @@ export async function exportPhoneSystemSnapshotNative(
       snapshotPath: parsed.snapshotPath,
       snapshotSha256: parsed.snapshotSha256,
       snapshotBytes: typeof parsed.snapshotBytes === 'number' ? parsed.snapshotBytes : undefined,
+      encrypted: Boolean(parsed.encrypted),
       vcfPath: parsed.vcfPath,
       vcfSha256: parsed.vcfSha256,
       vcfBytes: typeof parsed.vcfBytes === 'number' ? parsed.vcfBytes : undefined,
@@ -1772,6 +1775,7 @@ export async function restorePhoneSystemSnapshotNative(
     restoreCallLogs: boolean;
     restoreSystemSettings: boolean;
     exportSmsArchive: boolean;
+    decryptionPassword?: string;
   }
 ): Promise<import('../types/sync').PhoneSystemSnapshotRestoreResult> {
   const bridge = getBridge();

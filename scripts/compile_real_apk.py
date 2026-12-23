@@ -619,6 +619,8 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
 import android.net.Uri;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Environment;
@@ -660,14 +662,18 @@ import java.net.NetworkInterface;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Date;
 import java.util.EnumSet;
 import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.crypto.Cipher;
@@ -793,9 +799,32 @@ public final class NativeCore {
         }
     }
 
+    public static void deleteLegacyPublicPersistentFile(Context ctx) {
+        try {
+            if (!Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())) return;
+            File pubFile = getPublicPersistentFile();
+            if (pubFile.exists()) {
+                boolean deleted = pubFile.delete();
+                Log.i(TAG, "Removed legacy shared /Documents/ config file: " + deleted);
+            }
+            File parent = pubFile.getParentFile();
+            if (parent != null && parent.isDirectory()) {
+                String[] children = parent.list();
+                if (children != null && children.length == 0) {
+                    parent.delete();
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Could not delete legacy shared config file: " + e.getMessage());
+        }
+    }
+
     public static String readPersistentConfigJson(Context ctx) {
         if (ctx == null) return "";
         synchronized (PERSIST_LOCK) {
+            // Never auto-load vaultMeta, encryptedPassword, or drive config from shared /Documents/.
+            deleteLegacyPublicPersistentFile(ctx);
+
             String bestJson = sLatestConfigJson;
             long bestSavedAt = sLatestConfigSavedAt;
 
@@ -806,18 +835,6 @@ public final class NativeCore {
                 if (intTs >= 0L && (bestJson == null || intTs > bestSavedAt)) {
                     bestJson = intData;
                     bestSavedAt = intTs;
-                }
-            } catch (Exception ignored) {}
-
-            try {
-                if (hasExternalStoragePermission(ctx)) {
-                    File pubFile = getPublicPersistentFile();
-                    String pubData = readUtf8File(pubFile);
-                    long pubTs = extractSavedAt(pubData);
-                    if (pubTs >= 0L && (bestJson == null || pubTs > bestSavedAt)) {
-                        bestJson = pubData;
-                        bestSavedAt = pubTs;
-                    }
                 }
             } catch (Exception ignored) {}
 
@@ -871,16 +888,10 @@ public final class NativeCore {
     public static void writePersistentFilesInternal(Context ctx, String json) {
         if (ctx == null || json == null || json.isEmpty()) return;
         synchronized (PERSIST_LOCK) {
+            // Store config strictly in app-private storage; never write vaultMeta,
+            // encryptedPassword, or drive details to shared /Documents/.
             writeUtf8File(getInternalPersistentFile(ctx), json);
-            boolean mounted = Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState());
-            if (mounted && hasExternalStoragePermission(ctx)) {
-                String publicJson = stripPlaintextPasswordsFromJson(json);
-                if (publicJson != null) {
-                    writeUtf8File(getPublicPersistentFile(), publicJson);
-                } else {
-                    Log.w(TAG, "Skipped writing shared /Documents/ config because password sanitization failed.");
-                }
-            }
+            deleteLegacyPublicPersistentFile(ctx);
         }
     }
 
@@ -1045,12 +1056,23 @@ public final class NativeCore {
                     }
                 }
 
-                String driveId = drive.optString("id", "");
+                String driveId = drive.optString("id", "").trim();
+                int envVersion = encEnv.optInt("v", 1);
+                String aad;
+                if (envVersion == 2) {
+                    String dHost = drive.optString("host", "").trim().toLowerCase(Locale.ROOT);
+                    int dPort = drive.optInt("port", 445);
+                    if (dPort <= 0) dPort = 445;
+                    String dShare = drive.optString("share", "").trim().toLowerCase(Locale.ROOT);
+                    aad = "SMB_DRIVE_CRED_V2:" + driveId + "|" + dHost + "|" + dPort + "|" + dShare;
+                } else {
+                    aad = "SMB_DRIVE_CRED:" + driveId;
+                }
                 byte[] iv = Base64.decode(encEnv.getString("iv"), Base64.DEFAULT);
                 byte[] ct = Base64.decode(encEnv.getString("ciphertext"), Base64.DEFAULT);
                 Cipher pwCipher = Cipher.getInstance("AES/GCM/NoPadding");
                 pwCipher.init(Cipher.DECRYPT_MODE, aesKey, new GCMParameterSpec(128, iv));
-                pwCipher.updateAAD(("SMB_DRIVE_CRED:" + driveId).getBytes(StandardCharsets.UTF_8));
+                pwCipher.updateAAD(aad.getBytes(StandardCharsets.UTF_8));
                 String decryptedPw = new String(pwCipher.doFinal(ct), StandardCharsets.UTF_8);
                 return new String[]{ "ok", decryptedPw };
             } finally {
@@ -1270,20 +1292,93 @@ public final class NativeCore {
         } catch (Exception ignored) {}
     }
 
-    public static SmbConfig buildSmbConfig(String dialectName) {
+    public static String getConnectedWifiSsid(Context ctx) {
+        try {
+            WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm == null) return "";
+            WifiInfo info = wm.getConnectionInfo();
+            if (info == null) return "";
+            String ssid = info.getSSID();
+            if (ssid == null) return "";
+            ssid = ssid.trim();
+            if (ssid.startsWith("\"") && ssid.endsWith("\"") && ssid.length() >= 2) {
+                ssid = ssid.substring(1, ssid.length() - 1).trim();
+            }
+            if (ssid.isEmpty() || "<unknown ssid>".equalsIgnoreCase(ssid)) return "";
+            return ssid;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    public static boolean isWifiTrustedForBackground(Context ctx, JSONObject settings) {
+        if (settings == null) return true;
+        JSONArray trustedArr = settings.optJSONArray("trustedWifiSsids");
+        if (trustedArr == null || trustedArr.length() == 0) return true;
+        List<String> allowed = new ArrayList<String>();
+        for (int i = 0; i < trustedArr.length(); i++) {
+            String item = trustedArr.optString(i, "").trim();
+            if (!item.isEmpty()) allowed.add(item.toLowerCase(Locale.ROOT));
+        }
+        if (allowed.isEmpty()) return true;
+        String currentSsid = getConnectedWifiSsid(ctx).toLowerCase(Locale.ROOT);
+        if (currentSsid.isEmpty()) return false;
+        return allowed.contains(currentSsid);
+    }
+
+    public static String buildUniqueTrashPath(String baseFolder, String remSmbPath, long timestampMs) {
+        String baseClean = toSmbBackslashPath(baseFolder);
+        String cleanRem = toSmbBackslashPath(remSmbPath);
+        String rel = cleanRem;
+        if (!baseClean.isEmpty() && cleanRem.toLowerCase(Locale.ROOT).startsWith((baseClean + "\\").toLowerCase(Locale.ROOT))) {
+            rel = cleanRem.substring(baseClean.length() + 1);
+        }
+        String dirPart = "";
+        String fileName = rel;
+        int lastSlash = rel.lastIndexOf('\\');
+        if (lastSlash >= 0) {
+            dirPart = rel.substring(0, lastSlash);
+            fileName = rel.substring(lastSlash + 1);
+        }
+        String stem = fileName;
+        String ext = "";
+        int dot = fileName.lastIndexOf('.');
+        if (dot > 0 && dot < fileName.length() - 1) {
+            stem = fileName.substring(0, dot);
+            ext = fileName.substring(dot);
+        }
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", Locale.US);
+        fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+        String ts = fmt.format(new Date(timestampMs));
+        String trashRoot = baseClean.isEmpty() ? ".smb_trash" : (baseClean + "\\.smb_trash");
+        String trashDir = dirPart.isEmpty() ? trashRoot : (trashRoot + "\\" + dirPart);
+        return trashDir + "\\" + stem + "." + ts + ext;
+    }
+
+    public static SmbConfig buildSmbConfig(String dialectName, boolean allowUnencryptedSmb) {
         SmbConfig.Builder builder = SmbConfig.builder()
                 .withSecurityProvider(new BCSecurityProvider())
                 .withAuthenticators(Collections.<Factory.Named<Authenticator>>singletonList(new NtlmAuthenticator.Factory()))
                 .withMultiProtocolNegotiate(true)
+                .withSigningRequired(true)
+                .withEncryptData(!allowUnencryptedSmb)
                 .withTimeout(15, TimeUnit.SECONDS)
                 .withSoTimeout(25, TimeUnit.SECONDS);
 
-        if ("SMB 2.1".equals(dialectName)) {
-            builder.withDialects(SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
-        } else if ("SMB 3.0".equals(dialectName)) {
-            builder.withDialects(SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0, SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
+        if (!allowUnencryptedSmb) {
+            if ("SMB 3.0".equals(dialectName)) {
+                builder.withDialects(SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0);
+            } else {
+                builder.withDialects(SMB2Dialect.SMB_3_1_1, SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0);
+            }
         } else {
-            builder.withDialects(SMB2Dialect.SMB_3_1_1, SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0, SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
+            if ("SMB 2.1".equals(dialectName)) {
+                builder.withDialects(SMB2Dialect.SMB_2_1);
+            } else if ("SMB 3.0".equals(dialectName)) {
+                builder.withDialects(SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0, SMB2Dialect.SMB_2_1);
+            } else {
+                builder.withDialects(SMB2Dialect.SMB_3_1_1, SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0, SMB2Dialect.SMB_2_1);
+            }
         }
         return builder.build();
     }
@@ -1343,7 +1438,8 @@ public final class NativeCore {
             SMBClient attemptClient = null;
             Connection attemptConn = null;
             try {
-                attemptClient = new SMBClient(buildSmbConfig(dialect));
+                boolean allowUnencrypted = cfg.optBoolean("allowUnencryptedSmb", false);
+                attemptClient = new SMBClient(buildSmbConfig(dialect, allowUnencrypted));
                 attemptConn = attemptClient.connect(host, port);
                 Session attemptSession = attemptConn.authenticate(authCtx);
                 return new Object[]{ attemptClient, attemptConn, attemptSession };
@@ -2740,6 +2836,22 @@ public final class NativeSyncRunner {
                     continue;
                 }
 
+                if (wifiOnly && !NativeCore.isWifiTrustedForBackground(ctx, settings)) {
+                    long runAt = System.currentTimeMillis();
+                    String msg = "Paused: Current Wi-Fi network is not on your trusted Wi-Fi list (will retry in 15 min).";
+                    job.put("lastRunTime", runAt);
+                    job.put("lastRunStatus", "warning");
+                    job.put("lastRunSummary", msg);
+                    NativeSyncScheduler.setDeferUntil(ctx, jobId, runAt + 15L * 60L * 1000L);
+                    prependJsonArray(allLogs, makeLogEntry("bg_" + jobId, jobName, "Job: " + jobName, "Trusted Wi-Fi constraint", 0L, "failed", "N/A", "N/A", false, "warning", msg, msg), 350);
+                    if (shouldPostNotification(settings, "skipped")) {
+                        NativeCore.postSyncNotification(ctx, "Backup Paused (Untrusted Wi-Fi): " + jobName, msg, NativeCore.CHANNEL_ALERTS, 4200 + i);
+                    }
+                    overallStatus = "warning";
+                    overallSummary = msg;
+                    continue;
+                }
+
                 if (chargingOnly && !NativeCore.isCharging(ctx)) {
                     long runAt = System.currentTimeMillis();
                     String msg = "Paused: Device must be charging (will retry in 15 min).";
@@ -3050,14 +3162,39 @@ public final class NativeSyncRunner {
 
                     if ("mirror".equals(mode)) {
                         boolean toTrash = settings.optBoolean("deleteToTrashFirst", true);
+                        List<Map.Entry<String, JSONObject>> pendingDeletes = new ArrayList<Map.Entry<String, JSONObject>>();
                         for (Map.Entry<String, JSONObject> entry : remoteMap.entrySet()) {
                             if (!localActiveLowerPaths.contains(entry.getKey())) {
+                                pendingDeletes.add(entry);
+                            }
+                        }
+                        if (remoteMap.size() > 0 && pendingDeletes.size() * 10 > remoteMap.size()) {
+                            String warnMsg = "Mirror delete paused: would remove " + pendingDeletes.size() + " of " + remoteMap.size() + " remote files (>10%). Review and confirm in the app.";
+                            firstError = firstError.isEmpty() ? warnMsg : firstError;
+                            prependJsonArray(allLogs, makeLogEntry(sessionId, jobName, "Mirror Safety Guard", effectiveFolder, 0L, "skipped", "N/A", "N/A", false, "warning", warnMsg, warnMsg), 350);
+                            if (shouldPostNotification(settings, "skipped")) {
+                                NativeCore.postSyncNotification(ctx, "Mirror Delete Paused: " + jobName, warnMsg, NativeCore.CHANNEL_ALERTS, 4400 + i);
+                            }
+                        } else {
+                            long trashTs = System.currentTimeMillis();
+                            for (Map.Entry<String, JSONObject> entry : pendingDeletes) {
                                 JSONObject remObj = entry.getValue();
                                 String remSmbPath = NativeCore.toSmbBackslashPath(remObj.optString("smbPath", ""));
                                 try {
                                     if (toTrash) {
-                                        String baseClean = NativeCore.toSmbBackslashPath(effectiveFolder);
-                                        String trashPath = (baseClean.isEmpty() ? ".smb_trash" : (baseClean + "\\.smb_trash")) + "\\" + new java.io.File(remSmbPath.replace('\\', '/')).getName();
+                                        String baseTrashPath = NativeCore.buildUniqueTrashPath(effectiveFolder, remSmbPath, trashTs);
+                                        String trashPath = baseTrashPath;
+                                        int suffix = 1;
+                                        while (smbShare.fileExists(trashPath) && suffix < 1000) {
+                                            int dot = baseTrashPath.lastIndexOf('.');
+                                            int slash = baseTrashPath.lastIndexOf('\\');
+                                            if (dot > slash) {
+                                                trashPath = baseTrashPath.substring(0, dot) + "_" + suffix + baseTrashPath.substring(dot);
+                                            } else {
+                                                trashPath = baseTrashPath + "_" + suffix;
+                                            }
+                                            suffix++;
+                                        }
                                         NativeCore.ensureRemoteDirectories(smbShare, trashPath.substring(0, trashPath.lastIndexOf('\\')));
                                         try (com.hierynomus.smbj.share.File rf = smbShare.openFile(
                                                 remSmbPath,
@@ -3066,7 +3203,7 @@ public final class NativeSyncRunner {
                                                 SMB2ShareAccess.ALL,
                                                 SMB2CreateDisposition.FILE_OPEN,
                                                 EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))) {
-                                            rf.rename(trashPath, true);
+                                            rf.rename(trashPath, false);
                                         }
                                     } else {
                                         smbShare.rm(remSmbPath);
@@ -3327,6 +3464,13 @@ import java.net.SocketAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import org.bouncycastle.crypto.digests.SHA256Digest;
+import org.bouncycastle.crypto.generators.PKCS5S2ParametersGenerator;
+import org.bouncycastle.crypto.params.KeyParameter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -4019,20 +4163,30 @@ public class MainActivity extends Activity {
         }
     }
 
-    private SmbConfig buildSmbConfig(String dialectName) {
+    private SmbConfig buildSmbConfig(String dialectName, boolean allowUnencryptedSmb) {
         SmbConfig.Builder builder = SmbConfig.builder()
                 .withSecurityProvider(new BCSecurityProvider())
                 .withAuthenticators(Collections.<Factory.Named<Authenticator>>singletonList(new NtlmAuthenticator.Factory()))
                 .withMultiProtocolNegotiate(true)
+                .withSigningRequired(true)
+                .withEncryptData(!allowUnencryptedSmb)
                 .withTimeout(15, TimeUnit.SECONDS)
                 .withSoTimeout(25, TimeUnit.SECONDS);
 
-        if ("SMB 2.1".equals(dialectName)) {
-            builder.withDialects(SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
-        } else if ("SMB 3.0".equals(dialectName)) {
-            builder.withDialects(SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0, SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
+        if (!allowUnencryptedSmb) {
+            if ("SMB 3.0".equals(dialectName)) {
+                builder.withDialects(SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0);
+            } else {
+                builder.withDialects(SMB2Dialect.SMB_3_1_1, SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0);
+            }
         } else {
-            builder.withDialects(SMB2Dialect.SMB_3_1_1, SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0, SMB2Dialect.SMB_2_1, SMB2Dialect.SMB_2_0_2);
+            if ("SMB 2.1".equals(dialectName)) {
+                builder.withDialects(SMB2Dialect.SMB_2_1);
+            } else if ("SMB 3.0".equals(dialectName)) {
+                builder.withDialects(SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0, SMB2Dialect.SMB_2_1);
+            } else {
+                builder.withDialects(SMB2Dialect.SMB_3_1_1, SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0, SMB2Dialect.SMB_2_1);
+            }
         }
         return builder.build();
     }
@@ -4092,7 +4246,8 @@ public class MainActivity extends Activity {
             SMBClient attemptClient = null;
             Connection attemptConn = null;
             try {
-                attemptClient = new SMBClient(buildSmbConfig(dialect));
+                boolean allowUnencrypted = cfg.optBoolean("allowUnencryptedSmb", false);
+                attemptClient = new SMBClient(buildSmbConfig(dialect, allowUnencrypted));
                 attemptConn = attemptClient.connect(host, port);
                 Session attemptSession = attemptConn.authenticate(authCtx);
                 return new Object[]{ attemptClient, attemptConn, attemptSession };
@@ -4363,24 +4518,60 @@ public class MainActivity extends Activity {
             return true;
         }
 
+        private String extractSigningCertSha256(PackageInfo info) {
+            if (info == null) return "";
+            try {
+                byte[] certBytes = null;
+                if (Build.VERSION.SDK_INT >= 28) {
+                    try {
+                        java.lang.reflect.Field f = PackageInfo.class.getField("signingInfo");
+                        Object signingInfo = f.get(info);
+                        if (signingInfo != null) {
+                            Method getSigners = signingInfo.getClass().getMethod("getApkContentsSigners");
+                            Object arr = getSigners.invoke(signingInfo);
+                            if (arr instanceof android.content.pm.Signature[]) {
+                                android.content.pm.Signature[] sigs = (android.content.pm.Signature[]) arr;
+                                if (sigs.length > 0 && sigs[0] != null) {
+                                    certBytes = sigs[0].toByteArray();
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+                if (certBytes == null && info.signatures != null && info.signatures.length > 0 && info.signatures[0] != null) {
+                    certBytes = info.signatures[0].toByteArray();
+                }
+                if (certBytes == null) return "";
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                byte[] digest = md.digest(certBytes);
+                StringBuilder hex = new StringBuilder();
+                for (byte b : digest) {
+                    hex.append(String.format("%02x", b & 0xff));
+                }
+                return hex.toString();
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        private int getSigningFlagsCompat() {
+            // GET_SIGNING_CERTIFICATES (0x08000000) on API 28+, GET_SIGNATURES on older SDKs
+            return Build.VERSION.SDK_INT >= 28 ? 0x08000000 : PackageManager.GET_SIGNATURES;
+        }
+
         @JavascriptInterface
         public String getInstalledAppVersion() {
             JSONObject obj = new JSONObject();
             try {
                 PackageInfo info = getPackageManager().getPackageInfo(
                         getPackageName(),
-                        PackageManager.GET_SIGNATURES
+                        getSigningFlagsCompat()
                 );
                 obj.put("versionName", info.versionName != null ? info.versionName : "__FALLBACK_VERSION_NAME__");
                 obj.put("versionCode", info.versionCode);
-                if (info.signatures != null && info.signatures.length > 0 && info.signatures[0] != null) {
-                    MessageDigest md = MessageDigest.getInstance("SHA-256");
-                    byte[] digest = md.digest(info.signatures[0].toByteArray());
-                    StringBuilder hex = new StringBuilder();
-                    for (byte b : digest) {
-                        hex.append(String.format("%02x", b & 0xff));
-                    }
-                    obj.put("signingCertSha256", hex.toString());
+                String certSha = extractSigningCertSha256(info);
+                if (!certSha.isEmpty()) {
+                    obj.put("signingCertSha256", certSha);
                 }
             } catch (Exception e) {
                 try {
@@ -4844,6 +5035,29 @@ public class MainActivity extends Activity {
                         tmpApk.delete();
                         throw new Exception("Downloaded asset is not a valid APK/ZIP archive.");
                     }
+                }
+
+                // Verify APK package name and signing certificate match the installed app before opening installer.
+                PackageManager pm = getPackageManager();
+                int sigFlags = getSigningFlagsCompat();
+                PackageInfo archiveInfo = pm.getPackageArchiveInfo(tmpApk.getAbsolutePath(), sigFlags);
+                if (archiveInfo == null || archiveInfo.packageName == null) {
+                    tmpApk.delete();
+                    throw new Exception("Downloaded APK metadata could not be verified.");
+                }
+                if (!getPackageName().equals(archiveInfo.packageName)) {
+                    tmpApk.delete();
+                    throw new Exception("Downloaded APK package name mismatch (" + archiveInfo.packageName + "). Update blocked.");
+                }
+                PackageInfo installedInfo = pm.getPackageInfo(getPackageName(), sigFlags);
+                String installedCertSha = extractSigningCertSha256(installedInfo);
+                String archiveCertSha = extractSigningCertSha256(archiveInfo);
+                if (installedCertSha.isEmpty() || archiveCertSha.isEmpty()
+                        || !MessageDigest.isEqual(
+                                installedCertSha.getBytes(StandardCharsets.UTF_8),
+                                archiveCertSha.getBytes(StandardCharsets.UTF_8))) {
+                    tmpApk.delete();
+                    throw new Exception("Downloaded APK signing certificate does not match the installed app. Update blocked.");
                 }
 
                 if (targetApk.exists()) {
@@ -5979,8 +6193,8 @@ public class MainActivity extends Activity {
                 }
                 res.put("ok", hasPayload);
                 res.put("internalWritten", hasPayload);
-                res.put("externalWritten", hasPayload && hasExternalStoragePermission());
-                res.put("publicPath", getPublicPersistentFile().getAbsolutePath());
+                res.put("externalWritten", false);
+                res.put("publicPath", getInternalPersistentFile().getAbsolutePath());
                 res.put("internalPath", getInternalPersistentFile().getAbsolutePath());
             } catch (Exception e) {
                 Log.e(TAG, "savePersistentConfig error: " + e.getMessage());
@@ -6056,22 +6270,13 @@ public class MainActivity extends Activity {
         public String getPersistentStorageInfo() {
             JSONObject obj = new JSONObject();
             try {
-                File pubFile = getPublicPersistentFile();
                 File internalFile = getInternalPersistentFile();
-                boolean permGranted = hasExternalStoragePermission();
-                boolean mounted = Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState());
-                boolean externalWritable = mounted && permGranted;
-
                 SharedPreferences prefs = getSharedPreferences(PERSIST_PREFS, Context.MODE_PRIVATE);
                 long lastSavedAt = prefs.getLong(PERSIST_PREF_SAVED_AT_KEY, 0L);
 
                 long savedBytes = 0L;
                 boolean hasSavedSnapshot = false;
-                if (pubFile.exists() && pubFile.length() > 0) {
-                    savedBytes = pubFile.length();
-                    hasSavedSnapshot = true;
-                    if (lastSavedAt == 0L) lastSavedAt = pubFile.lastModified();
-                } else if (internalFile.exists() && internalFile.length() > 0) {
+                if (internalFile.exists() && internalFile.length() > 0) {
                     savedBytes = internalFile.length();
                     hasSavedSnapshot = true;
                     if (lastSavedAt == 0L) lastSavedAt = internalFile.lastModified();
@@ -6083,13 +6288,13 @@ public class MainActivity extends Activity {
                     }
                 }
 
-                obj.put("publicPath", pubFile.getAbsolutePath());
+                obj.put("publicPath", internalFile.getAbsolutePath());
                 obj.put("internalPath", internalFile.getAbsolutePath());
-                obj.put("externalWritable", externalWritable);
+                obj.put("externalWritable", false);
                 obj.put("hasSavedSnapshot", hasSavedSnapshot);
                 obj.put("savedBytes", savedBytes);
                 obj.put("lastSavedAt", lastSavedAt);
-                obj.put("needsStoragePermission", !permGranted && Build.VERSION.SDK_INT >= 23);
+                obj.put("needsStoragePermission", false);
             } catch (Exception e) {
                 Log.w(TAG, "getPersistentStorageInfo error: " + e.getMessage());
             }
@@ -6718,7 +6923,20 @@ public class MainActivity extends Activity {
                 session = (Session) smbConn[2];
                 share = (DiskShare) session.connectShare(shareName);
 
-                byte[] jsonBytes = snapshotDoc.toString(2).getBytes(StandardCharsets.UTF_8);
+                String encryptionPassword = opts.optString("encryptionPassword", "").trim();
+                boolean encryptSnapshot = !encryptionPassword.isEmpty();
+                if (encryptSnapshot && encryptionPassword.length() < 6) {
+                    throw new IllegalArgumentException("Snapshot encryption password must be at least 6 characters.");
+                }
+                if (opts.optBoolean("encryptSnapshot", false) && !encryptSnapshot) {
+                    throw new IllegalArgumentException("Snapshot encryption is enabled. Enter a snapshot password (6+ chars) before running a Full Backup.");
+                }
+
+                String snapshotText = snapshotDoc.toString(2);
+                if (encryptSnapshot) {
+                    snapshotText = encryptPhoneSnapshotJson(snapshotText, encryptionPassword);
+                }
+                byte[] jsonBytes = snapshotText.getBytes(StandardCharsets.UTF_8);
                 String snapshotSmbPath = snapshotDir + "\\Phone_System_Snapshot.json";
                 String jsonSha256 = writeBytesOverSmbVerified(share, snapshotSmbPath, jsonBytes);
 
@@ -6772,6 +6990,7 @@ public class MainActivity extends Activity {
                 out.put("snapshotPath", toForwardSlashPath(snapshotSmbPath));
                 out.put("snapshotSha256", jsonSha256);
                 out.put("snapshotBytes", jsonBytes.length);
+                out.put("encrypted", encryptSnapshot);
                 out.put("vcfPath", toForwardSlashPath(vcfSmbPath));
                 out.put("vcfSha256", vcfSha256);
                 out.put("vcfBytes", vcfBytesLen);
@@ -7182,6 +7401,67 @@ public class MainActivity extends Activity {
             return existing;
         }
 
+        private static final String SNAPSHOT_ENC_SCHEMA = "smbsyncpro.phone_snapshot.enc.v1";
+        private static final String SNAPSHOT_ENC_AAD = "SMB_PHONE_SNAPSHOT_V1";
+        private static final int SNAPSHOT_KDF_ITERATIONS = 250000;
+
+        private byte[] deriveSnapshotKeyBytes(String passphrase, byte[] salt, int iterations) {
+            PKCS5S2ParametersGenerator gen = new PKCS5S2ParametersGenerator(new SHA256Digest());
+            gen.init(passphrase.getBytes(StandardCharsets.UTF_8), salt, iterations);
+            KeyParameter kp = (KeyParameter) gen.generateDerivedMacParameters(256);
+            return kp.getKey();
+        }
+
+        private String encryptPhoneSnapshotJson(String plaintextJson, String passphrase) throws Exception {
+            SecureRandom rng = new SecureRandom();
+            byte[] salt = new byte[16];
+            byte[] iv = new byte[12];
+            rng.nextBytes(salt);
+            rng.nextBytes(iv);
+            byte[] keyBytes = deriveSnapshotKeyBytes(passphrase, salt, SNAPSHOT_KDF_ITERATIONS);
+            try {
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new GCMParameterSpec(128, iv));
+                cipher.updateAAD(SNAPSHOT_ENC_AAD.getBytes(StandardCharsets.UTF_8));
+                byte[] ct = cipher.doFinal(plaintextJson.getBytes(StandardCharsets.UTF_8));
+
+                JSONObject env = new JSONObject();
+                env.put("schema", SNAPSHOT_ENC_SCHEMA);
+                env.put("alg", "AES-256-GCM");
+                env.put("kdf", "PBKDF2-SHA256");
+                env.put("iterations", SNAPSHOT_KDF_ITERATIONS);
+                env.put("salt", Base64.encodeToString(salt, Base64.NO_WRAP));
+                env.put("iv", Base64.encodeToString(iv, Base64.NO_WRAP));
+                env.put("ciphertext", Base64.encodeToString(ct, Base64.NO_WRAP));
+                env.put("encryptedAt", System.currentTimeMillis());
+                return env.toString(2);
+            } finally {
+                java.util.Arrays.fill(keyBytes, (byte) 0);
+            }
+        }
+
+        private String decryptPhoneSnapshotJson(JSONObject env, String passphrase) throws Exception {
+            if (passphrase == null || passphrase.trim().isEmpty()) {
+                throw new IllegalArgumentException("This snapshot is encrypted. Enter the snapshot password to restore it.");
+            }
+            byte[] salt = Base64.decode(env.getString("salt"), Base64.DEFAULT);
+            byte[] iv = Base64.decode(env.getString("iv"), Base64.DEFAULT);
+            byte[] ct = Base64.decode(env.getString("ciphertext"), Base64.DEFAULT);
+            int iterations = Math.max(100000, env.optInt("iterations", SNAPSHOT_KDF_ITERATIONS));
+            byte[] keyBytes = deriveSnapshotKeyBytes(passphrase.trim(), salt, iterations);
+            try {
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new GCMParameterSpec(128, iv));
+                cipher.updateAAD(SNAPSHOT_ENC_AAD.getBytes(StandardCharsets.UTF_8));
+                byte[] plain = cipher.doFinal(ct);
+                return new String(plain, StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                throw new IllegalArgumentException("Incorrect snapshot password or corrupted backup file.");
+            } finally {
+                java.util.Arrays.fill(keyBytes, (byte) 0);
+            }
+        }
+
         @JavascriptInterface
         public String restorePhoneSystemSnapshotFromSmb(String driveJson, String snapshotRemotePath, String optionsJson) {
             JSONObject out = new JSONObject();
@@ -7194,10 +7474,14 @@ public class MainActivity extends Activity {
                     return out.toString();
                 }
 
-                JSONObject doc = new JSONObject(readRes.optString("text", "{}"));
                 JSONObject opts = (optionsJson != null && !optionsJson.trim().isEmpty())
                         ? new JSONObject(optionsJson)
                         : new JSONObject();
+                JSONObject doc = new JSONObject(readRes.optString("text", "{}"));
+                if (SNAPSHOT_ENC_SCHEMA.equals(doc.optString("schema", ""))) {
+                    String decrypted = decryptPhoneSnapshotJson(doc, opts.optString("decryptionPassword", ""));
+                    doc = new JSONObject(decrypted);
+                }
 
                 boolean restoreContacts = opts.optBoolean("restoreContacts", true);
                 boolean restoreCallLogs = opts.optBoolean("restoreCallLogs", true);
@@ -7429,6 +7713,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Remove any legacy shared /Documents/SMBSyncPro/smbsyncpro_config.json on upgrade.
+        NativeCore.deleteLegacyPublicPersistentFile(this);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
 
         mWebView = new WebView(this);
@@ -8094,7 +8380,7 @@ public class MainActivity extends Activity {
         os.path.join(libs_dir, 'mbassador-1.3.0.jar'),
         os.path.join(libs_dir, 'slf4j-api-1.7.36.jar'),
         os.path.join(libs_dir, 'slf4j-nop-1.7.36.jar'),
-        os.path.join(libs_dir, 'bcprov-jdk15on-1.70.jar'),
+        os.path.join(libs_dir, 'bcprov-jdk18on-1.87.jar'),
     ]
     for lj in lib_jars:
         if not os.path.exists(lj):
