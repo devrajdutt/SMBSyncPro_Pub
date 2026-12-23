@@ -1,0 +1,8 @@
+{
+  "name": "SMB SyncPro - Phone to Network Drive Backup",
+  "description": "Sync and back up photos, videos, documents, and device storage directly to Windows SMB2/SMB3 network drives or NAS shares with native Android background auto-sync, Tailscale VPN control, live gallery thumbnails, encrypted Keystore vault, restore tools, and SHA-256 verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
