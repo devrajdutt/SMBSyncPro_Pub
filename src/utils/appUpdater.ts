@@ -60,22 +60,19 @@ export const DEFAULT_UPDATE_CONFIG: UpdateConfig = {
 };
 
 /**
- * Resolves stored config safely across schema upgrades (defaults to GitHub Releases
- * for devrajdutt/SMBSyncPro_Pub while preserving explicit ai_studio selections).
+ * Resolves stored config safely across schema upgrades, always using GitHub Releases
+ * (defaulting to devrajdutt/SMBSyncPro_Pub).
  */
 export function resolveUpdateConfig(partial?: Partial<UpdateConfig> | null): UpdateConfig {
-  const mergedSource: UpdateSource =
-    partial?.updateSource === 'github' || partial?.updateSource === 'ai_studio'
-      ? partial.updateSource
-      : 'github';
+  const normalizedAiUrl = normalizeAiStudioBaseUrl(partial?.aiStudioUrl || '');
   const resolvedRepo =
     typeof partial?.githubRepo === 'string' && partial.githubRepo.trim()
       ? partial.githubRepo
       : DEFAULT_GITHUB_REPO;
 
   return {
-    updateSource: mergedSource,
-    aiStudioUrl: normalizeAiStudioBaseUrl(partial?.aiStudioUrl || '') || DEFAULT_AI_STUDIO_URL,
+    updateSource: 'github',
+    aiStudioUrl: normalizedAiUrl || DEFAULT_AI_STUDIO_URL,
     githubRepo: resolvedRepo,
     autoCheckOnLaunch: Boolean(partial?.autoCheckOnLaunch),
     autoDownloadAndPromptInstall: Boolean(partial?.autoDownloadAndPromptInstall),
@@ -570,10 +567,7 @@ export async function checkForUpdates(
   config: UpdateConfig,
   installed: InstalledVersionInfo = getInstalledAppVersionInfo()
 ): Promise<UpdateCheckResult> {
-  if (config.updateSource === 'github') {
-    return checkGitHubForUpdates(config.githubRepo, installed);
-  }
-  return checkAiStudioForUpdates(config.aiStudioUrl || DEFAULT_AI_STUDIO_URL, installed);
+  return checkGitHubForUpdates(config.githubRepo || DEFAULT_GITHUB_REPO, installed);
 }
 
 export async function triggerNativeOrBrowserApkUpdate(

@@ -2419,7 +2419,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
               pwCheck.password,
               lf.path,
               blob,
-              lf.checksum
+              isHexSha256(lf.checksum) ? lf.checksum : ''
             )
           : await uploadNativeFileToSmb(
               activeDrive,
@@ -4399,7 +4399,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 pwCheck.password,
                 targetUploadPath,
                 blob,
-                sourceChecksum,
+                isHexSha256(sourceChecksum) ? sourceChecksum : '',
                 pct => {
                   setActiveSession(prev => prev ? {
                     ...prev,

@@ -58,14 +58,28 @@ test('normalizeAiStudioManifestPayload resolves APK URL with build cache-buster 
   );
 });
 
-test('resolveUpdateConfig defaults to GitHub Releases while preserving explicit ai_studio selections', () => {
+test('resolveUpdateConfig always resolves updateSource to GitHub Releases', () => {
   const fresh = resolveUpdateConfig({});
   assert.equal(fresh.updateSource, 'github');
   assert.equal(fresh.githubRepo, 'devrajdutt/SMBSyncPro_Pub');
 
-  const explicitAiStudio = resolveUpdateConfig({ updateSource: 'ai_studio' });
-  assert.equal(explicitAiStudio.updateSource, 'ai_studio');
-  assert.equal(explicitAiStudio.aiStudioUrl, 'https://smb-syncpro-phone-to-netwrok-sync.ai.studio');
+  const retiredImplicit = resolveUpdateConfig({ updateSource: 'ai_studio' });
+  assert.equal(retiredImplicit.updateSource, 'github');
+  assert.equal(retiredImplicit.githubRepo, 'devrajdutt/SMBSyncPro_Pub');
+
+  const retiredExplicit = resolveUpdateConfig({
+    updateSource: 'ai_studio',
+    aiStudioUrl: 'https://smb-syncpro-phone-to-netwrok-sync.ai.studio/',
+  });
+  assert.equal(retiredExplicit.updateSource, 'github');
+  assert.equal(retiredExplicit.githubRepo, 'devrajdutt/SMBSyncPro_Pub');
+
+  const legacyCustomUrl = resolveUpdateConfig({
+    updateSource: 'ai_studio',
+    aiStudioUrl: 'https://updates.example.com',
+  });
+  assert.equal(legacyCustomUrl.updateSource, 'github');
+  assert.equal(legacyCustomUrl.githubRepo, 'devrajdutt/SMBSyncPro_Pub');
 
   const customGithub = resolveUpdateConfig({ githubRepo: 'devrajdutt/smb-syncpro' });
   assert.equal(customGithub.updateSource, 'github');

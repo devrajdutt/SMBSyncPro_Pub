@@ -15,8 +15,8 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useSync } from '../context/SyncContext';
-import { normalizeAiStudioBaseUrl, parseGitHubRepoSlug } from '../utils/appUpdater';
-import { APP_VERSION, DEFAULT_AI_STUDIO_URL, DEFAULT_GITHUB_REPO } from '../version';
+import { parseGitHubRepoSlug } from '../utils/appUpdater';
+import { APP_VERSION, DEFAULT_GITHUB_REPO } from '../version';
 
 interface ApkDownloadModalProps {
   isOpen: boolean;
@@ -418,30 +418,22 @@ export const ApkDownloadModal: React.FC<ApkDownloadModalProps> = ({
           <div className="space-y-0.5">
             <div className="font-semibold text-white flex items-center space-x-2">
               <RefreshCw className="w-3.5 h-3.5 text-cyan-400" />
-              <span>
-                {updateConfig.updateSource === 'github'
-                  ? 'GitHub Releases In-App Updater'
-                  : 'AI Studio Direct In-App Updater'}
-              </span>
+              <span>GitHub Releases In-App Updater</span>
               <span className="font-mono text-[10px] text-slate-400">
                 (Installed v{installedVersionInfo.versionName})
               </span>
             </div>
             <p className="text-[11px] text-slate-400">
-              {updateConfig.updateSource === 'github'
-                ? parseGitHubRepoSlug(updateConfig.githubRepo)
-                  ? latestUpdateCheck?.updateAvailable && latestUpdateCheck.latestRelease
-                    ? `Update ${latestUpdateCheck.latestRelease.tagName} ready from ${parseGitHubRepoSlug(updateConfig.githubRepo)}.`
-                    : `Tracking ${parseGitHubRepoSlug(updateConfig.githubRepo)} releases automatically.`
-                  : 'Configure your GitHub repository in Settings to check for & install new APK releases.'
-                : latestUpdateCheck?.updateAvailable && latestUpdateCheck.latestRelease
-                ? `Update ${latestUpdateCheck.latestRelease.tagName} ready from ${normalizeAiStudioBaseUrl(updateConfig.aiStudioUrl) || DEFAULT_AI_STUDIO_URL}.`
-                : `Checks ${normalizeAiStudioBaseUrl(updateConfig.aiStudioUrl) || DEFAULT_AI_STUDIO_URL} for direct in-place APK updates.`}
+              {parseGitHubRepoSlug(updateConfig.githubRepo)
+                ? latestUpdateCheck?.updateAvailable && latestUpdateCheck.latestRelease
+                  ? `Update ${latestUpdateCheck.latestRelease.tagName} ready from ${parseGitHubRepoSlug(updateConfig.githubRepo)}.`
+                  : `Tracking ${parseGitHubRepoSlug(updateConfig.githubRepo)} releases automatically.`
+                : 'Configure your GitHub repository in Settings to check for & install new APK releases.'}
             </p>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {(updateConfig.updateSource !== 'github' || Boolean(parseGitHubRepoSlug(updateConfig.githubRepo))) && (
+            {Boolean(parseGitHubRepoSlug(updateConfig.githubRepo)) && (
               latestUpdateCheck?.updateAvailable && latestUpdateCheck.latestRelease?.apkAsset ? (
                 <button
                   type="button"

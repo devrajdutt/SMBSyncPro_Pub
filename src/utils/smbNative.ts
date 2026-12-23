@@ -373,6 +373,9 @@ export async function uploadBlobToNativeSmb(
     return {
       success: Boolean(commitRes.success),
       verified: Boolean(commitRes.verified),
+      ...(typeof commitRes.sourceChecksum === 'string'
+        ? { sourceChecksum: commitRes.sourceChecksum }
+        : {}),
       remoteChecksum: commitRes.remoteChecksum,
       remoteSize: typeof commitRes.remoteSize === 'number' ? commitRes.remoteSize : undefined,
       smbPath: commitRes.smbPath || shareRelPath,

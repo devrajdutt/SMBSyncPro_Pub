@@ -5446,7 +5446,9 @@ public class MainActivity extends Activity {
                     createdFolder = ensureRemoteDirectories(share, parentDir);
                 }
 
-                // 1. Write staged bytes over SMB
+                // 1. Write staged bytes over SMB while computing the real source SHA-256
+                MessageDigest stageMd = MessageDigest.getInstance("SHA-256");
+                long stageBytes = 0L;
                 try (com.hierynomus.smbj.share.File smbFile = share.openFile(
                         cleanSmbFile,
                         EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ, AccessMask.DELETE),
@@ -5459,10 +5461,14 @@ public class MainActivity extends Activity {
                     byte[] buf = new byte[64 * 1024];
                     int read;
                     while ((read = localIn.read(buf)) != -1) {
+                        stageMd.update(buf, 0, read);
+                        stageBytes += read;
                         remoteOut.write(buf, 0, read);
                     }
                     remoteOut.flush();
                 }
+
+                String stageSha256 = bytesToHex(stageMd.digest());
 
                 // 2. Read back file bytes directly from SMB share to compute real remote SHA-256
                 MessageDigest md = MessageDigest.getInstance("SHA-256");
@@ -5484,20 +5490,35 @@ public class MainActivity extends Activity {
                 }
 
                 String remoteSha256 = bytesToHex(md.digest());
-                boolean sizeMatch = remoteBytesRead == stageFile.length();
-                boolean hashMatch = expectedSha256 == null || expectedSha256.isEmpty() || expectedSha256.equalsIgnoreCase(remoteSha256);
-                boolean verified = sizeMatch && hashMatch;
+                boolean sizeMatch = remoteBytesRead == stageBytes && stageBytes == stageFile.length();
+                boolean srcDstMatch = stageSha256.equalsIgnoreCase(remoteSha256);
+                boolean expectedMatch = expectedSha256 == null
+                        || expectedSha256.isEmpty()
+                        || expectedSha256.startsWith("native_pending_")
+                        || expectedSha256.startsWith("size-")
+                        || expectedSha256.equalsIgnoreCase(stageSha256);
+                // Trust freshly hashed source bytes vs remote read-back; a stale cached JS hash
+                // must not fail an upload that is verified byte-for-byte on the SMB share.
+                boolean verified = sizeMatch && srcDstMatch;
 
                 out.put("success", verified);
                 out.put("verified", verified);
+                out.put("sourceChecksum", stageSha256);
                 out.put("remoteChecksum", remoteSha256);
                 out.put("remoteSize", remoteBytesRead);
+                out.put("checksumStale", !expectedMatch);
                 out.put("smbPath", toForwardSlashPath(cleanSmbFile));
                 if (!createdFolder.isEmpty()) {
                     out.put("folderCreated", createdFolder);
                 }
                 if (!verified) {
-                    out.put("error", "Remote SMB verification mismatch (expected size " + stageFile.length() + ", read " + remoteBytesRead + ").");
+                    if (!sizeMatch) {
+                        out.put("error", "Remote SMB size mismatch (uploaded " + stageBytes + " bytes, read back " + remoteBytesRead + " bytes).");
+                    } else {
+                        String sShort = stageSha256.length() >= 8 ? stageSha256.substring(0, 8) : stageSha256;
+                        String rShort = remoteSha256.length() >= 8 ? remoteSha256.substring(0, 8) : remoteSha256;
+                        out.put("error", "Remote SMB SHA-256 mismatch (size " + stageBytes + " bytes matched, source " + sShort + " != remote " + rShort + ").");
+                    }
                 }
             } catch (Exception e) {
                 Log.e(TAG, "smbCommitUpload failed: " + e.getMessage());
@@ -5608,20 +5629,30 @@ public class MainActivity extends Activity {
                 boolean expectedMatch = expectedSha256 == null
                         || expectedSha256.isEmpty()
                         || expectedSha256.startsWith("native_pending_")
+                        || expectedSha256.startsWith("size-")
                         || expectedSha256.equalsIgnoreCase(sourceSha256);
-                boolean verified = sizeMatch && srcDstMatch && expectedMatch;
+                // Trust freshly hashed source bytes vs remote read-back; a stale cached JS hash
+                // (e.g. file edited in place at same size) must not fail a verified upload.
+                boolean verified = sizeMatch && srcDstMatch;
 
                 out.put("success", verified);
                 out.put("verified", verified);
                 out.put("sourceChecksum", sourceSha256);
                 out.put("remoteChecksum", remoteSha256);
                 out.put("remoteSize", remoteBytesRead);
+                out.put("checksumStale", !expectedMatch);
                 out.put("smbPath", toForwardSlashPath(cleanSmbFile));
                 if (!createdFolder.isEmpty()) {
                     out.put("folderCreated", createdFolder);
                 }
                 if (!verified) {
-                    out.put("error", "Remote SMB verification mismatch (expected size " + sourceBytes + ", read " + remoteBytesRead + ").");
+                    if (!sizeMatch) {
+                        out.put("error", "Remote SMB size mismatch (uploaded " + sourceBytes + " bytes, read back " + remoteBytesRead + " bytes).");
+                    } else {
+                        String sShort = sourceSha256.length() >= 8 ? sourceSha256.substring(0, 8) : sourceSha256;
+                        String rShort = remoteSha256.length() >= 8 ? remoteSha256.substring(0, 8) : remoteSha256;
+                        out.put("error", "Remote SMB SHA-256 mismatch (size " + sourceBytes + " bytes matched, source " + sShort + " != remote " + rShort + ").");
+                    }
                 }
             } catch (Exception e) {
                 Log.e(TAG, "smbUploadNativeFile failed: " + e.getMessage());
