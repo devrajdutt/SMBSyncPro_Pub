@@ -1,0 +1,125 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Optional override version (e.g. 2.5.1)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Android build toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            android-sdk-platform-23 \
+            aapt \
+            zipalign \
+            apksigner \
+            proguard-cli \
+            dalvik-exchange
+
+      - name: Install npm dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Run unit tests & TypeScript check
+        run: |
+          npx tsx --test src/utils/*.test.ts
+          python3 -m unittest scripts/test_apk_versioning.py
+          npm run lint
+
+      - name: Determine APK version & tag
+        id: meta
+        shell: bash
+        run: |
+          BASE_VER=$(node -e "const fs=require('fs');const m=fs.readFileSync('src/version.ts','utf8').match(/APP_VERSION\s*=\s*'([^']+)'/);console.log(m?m[1]:'2.5.4')")
+          BASE_CODE=$(node -e "const fs=require('fs');const m=fs.readFileSync('src/version.ts','utf8').match(/APP_VERSION_CODE\s*=\s*(\d+)/);console.log(m?Number(m[1]):209)")
+          if [ -n "${{ github.event.inputs.version_name }}" ]; then
+            VER="${{ github.event.inputs.version_name }}"
+            VER="${VER#v}"
+            TAG="v${VER}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          else
+            MAJOR_MINOR=$(echo "$BASE_VER" | awk -F. '{print $1"."$2}')
+            PATCH=$(echo "$BASE_VER" | awk -F. '{print ($3 ~ /^[0-9]+$/ ? $3 : 0)}')
+            VER="${MAJOR_MINOR}.$((PATCH + ${{ github.run_number }}))"
+            TAG="v${VER}"
+          fi
+          CODE=$((BASE_CODE + ${{ github.run_number }}))
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Decode release keystore from GitHub Secrets (fail closed)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          missing=""
+          [ -z "$ANDROID_KEYSTORE_BASE64" ] && missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -z "$ANDROID_KEYSTORE_PASS" ] && missing="$missing ANDROID_KEYSTORE_PASS"
+          [ -z "$ANDROID_KEY_ALIAS" ] && missing="$missing ANDROID_KEY_ALIAS"
+          [ -z "$ANDROID_KEY_PASS" ] && missing="$missing ANDROID_KEY_PASS"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required GitHub Secrets:$missing"
+            exit 1
+          fi
+          KS_FILE="${{ runner.temp }}/smbsyncpro-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KS_FILE"
+          chmod 600 "$KS_FILE"
+          echo "KS_FILE=$KS_FILE" >> "$GITHUB_ENV"
+
+      - name: Compile signed Android APK
+        env:
+          APK_VERSION_NAME: ${{ steps.meta.outputs.version }}
+          APK_VERSION_CODE: ${{ steps.meta.outputs.code }}
+          APK_KEYSTORE_PATH: ${{ env.KS_FILE }}
+          APK_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          APK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          APK_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          python3 scripts/compile_real_apk.py
+          cp public/SMB_SyncPro_v2.4.apk "SMB_SyncPro_v${{ steps.meta.outputs.version }}.apk"
+          cp public/SMB_SyncPro_v2.4.apk "SMB_SyncPro-latest.apk"
+          sha256sum "SMB_SyncPro_v${{ steps.meta.outputs.version }}.apk" "SMB_SyncPro-latest.apk" > apk-checksums.sha256
+
+      - name: Publish GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: SMB SyncPro ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            SMB_SyncPro_v${{ steps.meta.outputs.version }}.apk
+            SMB_SyncPro-latest.apk
+            apk-checksums.sha256
