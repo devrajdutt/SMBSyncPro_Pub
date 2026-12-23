@@ -56,23 +56,32 @@ jobs:
       - name: Determine APK version & tag
         id: meta
         shell: bash
+        env:
+          INPUT_VERSION_NAME: ${{ github.event.inputs.version_name }}
+          EVENT_REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           BASE_VER=$(node -e "const fs=require('fs');const m=fs.readFileSync('src/version.ts','utf8').match(/APP_VERSION\s*=\s*'([^']+)'/);console.log(m?m[1]:'2.5.4')")
           BASE_CODE=$(node -e "const fs=require('fs');const m=fs.readFileSync('src/version.ts','utf8').match(/APP_VERSION_CODE\s*=\s*(\d+)/);console.log(m?Number(m[1]):209)")
-          if [ -n "${{ github.event.inputs.version_name }}" ]; then
-            VER="${{ github.event.inputs.version_name }}"
-            VER="${VER#v}"
+          if [ -n "$INPUT_VERSION_NAME" ]; then
+            CLEAN_INPUT="${INPUT_VERSION_NAME#v}"
+            if [[ ! "$CLEAN_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid version_name input format: must look like 2.5.25"
+              exit 1
+            fi
+            VER="$CLEAN_INPUT"
             TAG="v${VER}"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
+          elif [[ "$EVENT_REF" == refs/tags/v* ]]; then
+            TAG="$REF_NAME"
             VER="${TAG#v}"
           else
             MAJOR_MINOR=$(echo "$BASE_VER" | awk -F. '{print $1"."$2}')
             PATCH=$(echo "$BASE_VER" | awk -F. '{print ($3 ~ /^[0-9]+$/ ? $3 : 0)}')
-            VER="${MAJOR_MINOR}.$((PATCH + ${{ github.run_number }}))"
+            VER="${MAJOR_MINOR}.$((PATCH + RUN_NUMBER))"
             TAG="v${VER}"
           fi
-          CODE=$((BASE_CODE + ${{ github.run_number }}))
+          CODE=$((BASE_CODE + RUN_NUMBER))
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"

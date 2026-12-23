@@ -268,9 +268,9 @@ def build_apk():
         android:label="@string/app_name"
         android:icon="@drawable/ic_launcher"
         android:theme="@style/AppTheme"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:hardwareAccelerated="true"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="false">
         
         <activity
             android:name=".MainActivity"
@@ -300,7 +300,6 @@ def build_apk():
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-                <action android:name="com.smbsyncpro.backup.ACTION_RUN_SCHEDULED_SYNC" />
             </intent-filter>
         </receiver>
 
@@ -347,6 +346,20 @@ public class ApkFileProvider extends ContentProvider {
         }
         File updatesDir = new File(getContext().getCacheDir(), "updates");
         File target = new File(updatesDir, fileName);
+        try {
+            String baseCanonical = updatesDir.getCanonicalPath();
+            if (!baseCanonical.endsWith(File.separator)) {
+                baseCanonical = baseCanonical + File.separator;
+            }
+            String targetCanonical = target.getCanonicalPath();
+            if (!targetCanonical.startsWith(baseCanonical)) {
+                throw new FileNotFoundException("APK path outside updates directory");
+            }
+        } catch (FileNotFoundException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new FileNotFoundException("Unable to validate APK path");
+        }
         if (!target.exists() || !target.isFile()) {
             throw new FileNotFoundException("APK file not found");
         }
@@ -751,6 +764,35 @@ public final class NativeCore {
         }
     }
 
+    public static String stripPlaintextPasswordsFromJson(String json) {
+        if (json == null || json.isEmpty()) return null;
+        try {
+            JSONObject obj = new JSONObject(json);
+            JSONArray drives = obj.optJSONArray("smbDrives");
+            if (drives != null) {
+                for (int i = 0; i < drives.length(); i++) {
+                    JSONObject drive = drives.optJSONObject(i);
+                    if (drive == null) continue;
+                    boolean isGuest = drive.optBoolean("isGuest", false);
+                    boolean hasEncrypted = drive.has("encryptedPassword") && !drive.isNull("encryptedPassword");
+                    boolean hasPw = drive.optBoolean("hasPassword", false) || hasEncrypted;
+                    if (drive.has("password")) {
+                        String plainPw = drive.optString("password", "");
+                        if (!plainPw.isEmpty()) {
+                            hasPw = true;
+                        }
+                        drive.remove("password");
+                    }
+                    drive.put("hasPassword", !isGuest && hasPw);
+                }
+            }
+            return obj.toString();
+        } catch (Exception e) {
+            Log.w(TAG, "Failed sanitizing config JSON for public storage: " + e.getMessage());
+            return null;
+        }
+    }
+
     public static String readPersistentConfigJson(Context ctx) {
         if (ctx == null) return "";
         synchronized (PERSIST_LOCK) {
@@ -832,7 +874,12 @@ public final class NativeCore {
             writeUtf8File(getInternalPersistentFile(ctx), json);
             boolean mounted = Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState());
             if (mounted && hasExternalStoragePermission(ctx)) {
-                writeUtf8File(getPublicPersistentFile(), json);
+                String publicJson = stripPlaintextPasswordsFromJson(json);
+                if (publicJson != null) {
+                    writeUtf8File(getPublicPersistentFile(), publicJson);
+                } else {
+                    Log.w(TAG, "Skipped writing shared /Documents/ config because password sanitization failed.");
+                }
             }
         }
     }
@@ -1825,11 +1872,40 @@ import org.json.JSONObject;
 
 public final class NativeSyncScheduler {
     public static final String ACTION_RUN_SCHEDULED_SYNC = "com.smbsyncpro.backup.ACTION_RUN_SCHEDULED_SYNC";
+    public static final String EXTRA_ALARM_TOKEN = "alarm_token";
     public static final String SCHED_PREFS = "smb_bg_scheduler_prefs";
+    private static final String PREF_ALARM_TOKEN = "internal_alarm_token";
     private static final int ALARM_REQUEST_CODE = 4402;
     private static final int JOB_ID = 4401;
 
     private NativeSyncScheduler() {}
+
+    public static String getOrCreateAlarmToken(Context ctx) {
+        SharedPreferences prefs = ctx.getSharedPreferences(SCHED_PREFS, Context.MODE_PRIVATE);
+        String token = prefs.getString(PREF_ALARM_TOKEN, null);
+        if (token == null || token.length() < 32) {
+            byte[] bytes = new byte[24];
+            new java.security.SecureRandom().nextBytes(bytes);
+            StringBuilder sb = new StringBuilder(bytes.length * 2);
+            for (byte b : bytes) {
+                sb.append(String.format("%02x", b));
+            }
+            token = sb.toString();
+            prefs.edit().putString(PREF_ALARM_TOKEN, token).apply();
+        }
+        return token;
+    }
+
+    public static boolean isValidAlarmToken(Context ctx, String provided) {
+        if (provided == null || provided.isEmpty()) return false;
+        SharedPreferences prefs = ctx.getSharedPreferences(SCHED_PREFS, Context.MODE_PRIVATE);
+        String expected = prefs.getString(PREF_ALARM_TOKEN, null);
+        if (expected == null || expected.isEmpty()) return false;
+        return java.security.MessageDigest.isEqual(
+                expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                provided.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+        );
+    }
 
     public static long calculateNextRunTime(JSONObject schedule, long fromTime) {
         if (schedule == null) return fromTime + 30L * 60L * 1000L;
@@ -1997,6 +2073,7 @@ public final class NativeSyncScheduler {
             AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
             Intent alarmIntent = new Intent(ctx, SyncAlarmReceiver.class);
             alarmIntent.setAction(ACTION_RUN_SCHEDULED_SYNC);
+            alarmIntent.putExtra(EXTRA_ALARM_TOKEN, getOrCreateAlarmToken(ctx));
             int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? 0x04000000 : 0);
             PendingIntent pi = PendingIntent.getBroadcast(ctx, ALARM_REQUEST_CODE, alarmIntent, piFlags);
 
@@ -2136,6 +2213,11 @@ public class SyncAlarmReceiver extends BroadcastReceiver {
                     NativeSyncScheduler.startBackgroundService(context, "boot_catchup");
                 }
             } else if (NativeSyncScheduler.ACTION_RUN_SCHEDULED_SYNC.equals(action)) {
+                String token = intent != null ? intent.getStringExtra(NativeSyncScheduler.EXTRA_ALARM_TOKEN) : null;
+                if (!NativeSyncScheduler.isValidAlarmToken(context, token)) {
+                    Log.w(NativeCore.TAG, "Ignored unauthorized ACTION_RUN_SCHEDULED_SYNC broadcast");
+                    return;
+                }
                 NativeSyncScheduler.startBackgroundService(context, "alarm_trigger");
             }
         } catch (Exception e) {
@@ -4736,10 +4818,19 @@ public class MainActivity extends Activity {
                      FileOutputStream fos = new FileOutputStream(tmpApk, false)) {
                     byte[] buf = new byte[32 * 1024];
                     int read;
+                    long totalBytes = 0L;
+                    long maxApkBytes = 100L * 1024L * 1024L;
                     while ((read = in.read(buf)) != -1) {
+                        totalBytes += read;
+                        if (totalBytes > maxApkBytes) {
+                            throw new Exception("APK download exceeded maximum 100 MB limit.");
+                        }
                         fos.write(buf, 0, read);
                     }
                     fos.getFD().sync();
+                } catch (Exception dlEx) {
+                    try { if (tmpApk.exists()) tmpApk.delete(); } catch (Exception ignored) {}
+                    throw dlEx;
                 }
 
                 if (tmpApk.length() < 100 * 1024) {
@@ -7317,10 +7408,10 @@ public class MainActivity extends Activity {
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
-        settings.setAllowFileAccess(true);
+        settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true);
-        settings.setAllowFileAccessFromFileURLs(true);
-        settings.setAllowUniversalAccessFromFileURLs(true);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setLoadWithOverviewMode(true);
         settings.setUseWideViewPort(true);
         settings.setSupportZoom(false);
@@ -7332,7 +7423,10 @@ public class MainActivity extends Activity {
         mWebView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (url.startsWith("https://smbsyncpro.app")) {
+                if (url == null || url.isEmpty()) {
+                    return true;
+                }
+                if (url.startsWith("https://smbsyncpro.app/") || url.equals("https://smbsyncpro.app")) {
                     return false;
                 }
                 if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("mailto:")) {
@@ -7340,12 +7434,12 @@ public class MainActivity extends Activity {
                         Intent externalIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                         externalIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                         startActivity(externalIntent);
-                        return true;
                     } catch (Exception e) {
                         Log.w(TAG, "Unable to open external URL via Intent: " + e.getMessage());
                     }
+                    return true;
                 }
-                view.loadUrl(url);
+                Log.w(TAG, "Blocked unsafe WebView navigation scheme");
                 return true;
             }
 

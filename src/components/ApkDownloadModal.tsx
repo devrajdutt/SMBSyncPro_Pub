@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { useSync } from '../context/SyncContext';
 import { normalizeAiStudioBaseUrl, parseGitHubRepoSlug } from '../utils/appUpdater';
-import { APP_VERSION, DEFAULT_AI_STUDIO_URL } from '../version';
+import { APP_VERSION, DEFAULT_AI_STUDIO_URL, DEFAULT_GITHUB_REPO } from '../version';
 
 interface ApkDownloadModalProps {
   isOpen: boolean;
@@ -64,8 +64,9 @@ export const ApkDownloadModal: React.FC<ApkDownloadModalProps> = ({
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const [isDownloading, setIsDownloading] = useState<boolean>(false);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
-  const githubSlug = parseGitHubRepoSlug(updateConfig.githubRepo) || 'devrajdutt/SMBSyncPro_public';
+  const githubSlug = parseGitHubRepoSlug(updateConfig.githubRepo) || DEFAULT_GITHUB_REPO;
   const githubReleasesUrl = `https://github.com/${githubSlug}/releases/latest`;
+  const githubLatestApkUrl = `${githubReleasesUrl}/download/SMB_SyncPro-latest.apk`;
   const [downloadSuccess, setDownloadSuccess] = useState<boolean>(false);
   const [showWebApkGuide, setShowWebApkGuide] = useState<boolean>(false);
   const [appUrl, setAppUrl] = useState<string>('');
@@ -254,42 +255,26 @@ export const ApkDownloadModal: React.FC<ApkDownloadModalProps> = ({
               </div>
             </div>
 
-            <button
-              onClick={handleDownloadApk}
-              disabled={isDownloading}
-              className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-semibold text-xs transition flex items-center justify-center space-x-2 shadow-lg shadow-emerald-600/30 disabled:opacity-50 cursor-pointer"
-            >
-              {isDownloading ? (
-                <>
-                  <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                  <span>Preparing APK Download...</span>
-                </>
-              ) : downloadSuccess ? (
-                <>
-                  <Check className="w-4 h-4 text-emerald-200" />
-                  <span>Downloaded APK to Device!</span>
-                </>
-              ) : (
-                <>
-                  <Download className="w-4 h-4" />
-                  <span>Download Signed APK</span>
-                </>
-              )}
-            </button>
-            {downloadNotice && (
-              <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-700 text-[11px] text-slate-300 space-y-2">
-                <p>{downloadNotice}</p>
-                <a
-                  href={githubReleasesUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center space-x-1.5 text-emerald-300 hover:text-emerald-200 font-semibold underline"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Open GitHub Releases</span>
-                </a>
-              </div>
-            )}
+            <div className="space-y-2">
+              <a
+                href={githubLatestApkUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-semibold text-xs transition flex items-center justify-center space-x-2 shadow-lg shadow-emerald-600/30 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>Download Latest Signed APK</span>
+              </a>
+              <a
+                href={githubReleasesUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium text-xs transition flex items-center justify-center space-x-1.5 border border-slate-700"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-emerald-400" />
+                <span>View Release Notes &amp; Checksums ({githubSlug})</span>
+              </a>
+            </div>
           </div>
 
           {/* Card 2: 1-Tap Home Screen WebAPK */}

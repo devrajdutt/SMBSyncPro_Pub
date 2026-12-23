@@ -1,4 +1,4 @@
-import { APP_VERSION, APP_VERSION_CODE, DEFAULT_AI_STUDIO_URL } from '../version';
+import { APP_VERSION, APP_VERSION_CODE, DEFAULT_AI_STUDIO_URL, DEFAULT_GITHUB_REPO } from '../version';
 import { invokeAndroidAsync } from './smbNative';
 
 export type UpdateSource = 'ai_studio' | 'github';
@@ -52,29 +52,31 @@ export interface UpdateCheckResult {
 }
 
 export const DEFAULT_UPDATE_CONFIG: UpdateConfig = {
-  updateSource: 'ai_studio',
+  updateSource: 'github',
   aiStudioUrl: DEFAULT_AI_STUDIO_URL,
-  githubRepo: '',
+  githubRepo: DEFAULT_GITHUB_REPO,
   autoCheckOnLaunch: false,
   autoDownloadAndPromptInstall: false,
 };
 
 /**
- * Resolves stored config safely across schema upgrades (defaults to 'ai_studio'
- * unless a legacy saved config already configured githubRepo without updateSource).
+ * Resolves stored config safely across schema upgrades (defaults to GitHub Releases
+ * for devrajdutt/SMBSyncPro_Pub while preserving explicit ai_studio selections).
  */
 export function resolveUpdateConfig(partial?: Partial<UpdateConfig> | null): UpdateConfig {
   const mergedSource: UpdateSource =
     partial?.updateSource === 'github' || partial?.updateSource === 'ai_studio'
       ? partial.updateSource
-      : partial?.githubRepo && parseGitHubRepoSlug(partial.githubRepo)
-      ? 'github'
-      : 'ai_studio';
+      : 'github';
+  const resolvedRepo =
+    typeof partial?.githubRepo === 'string' && partial.githubRepo.trim()
+      ? partial.githubRepo
+      : DEFAULT_GITHUB_REPO;
 
   return {
     updateSource: mergedSource,
     aiStudioUrl: normalizeAiStudioBaseUrl(partial?.aiStudioUrl || '') || DEFAULT_AI_STUDIO_URL,
-    githubRepo: typeof partial?.githubRepo === 'string' ? partial.githubRepo : '',
+    githubRepo: resolvedRepo,
     autoCheckOnLaunch: Boolean(partial?.autoCheckOnLaunch),
     autoDownloadAndPromptInstall: Boolean(partial?.autoDownloadAndPromptInstall),
     ...(typeof partial?.lastCheckedAt === 'number' ? { lastCheckedAt: partial.lastCheckedAt } : {}),

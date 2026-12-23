@@ -58,13 +58,18 @@ test('normalizeAiStudioManifestPayload resolves APK URL with build cache-buster 
   );
 });
 
-test('resolveUpdateConfig defaults to ai_studio while preserving legacy github configurations', () => {
+test('resolveUpdateConfig defaults to GitHub Releases while preserving explicit ai_studio selections', () => {
   const fresh = resolveUpdateConfig({});
-  assert.equal(fresh.updateSource, 'ai_studio');
-  assert.equal(fresh.aiStudioUrl, 'https://smb-syncpro-phone-to-netwrok-sync.ai.studio');
+  assert.equal(fresh.updateSource, 'github');
+  assert.equal(fresh.githubRepo, 'devrajdutt/SMBSyncPro_Pub');
 
-  const legacyGithub = resolveUpdateConfig({ githubRepo: 'devrajdutt/smb-syncpro' });
-  assert.equal(legacyGithub.updateSource, 'github');
+  const explicitAiStudio = resolveUpdateConfig({ updateSource: 'ai_studio' });
+  assert.equal(explicitAiStudio.updateSource, 'ai_studio');
+  assert.equal(explicitAiStudio.aiStudioUrl, 'https://smb-syncpro-phone-to-netwrok-sync.ai.studio');
+
+  const customGithub = resolveUpdateConfig({ githubRepo: 'devrajdutt/smb-syncpro' });
+  assert.equal(customGithub.updateSource, 'github');
+  assert.equal(customGithub.githubRepo, 'devrajdutt/smb-syncpro');
 });
 
 test('parseVersionTuple and compareVersions compare semver and build tags accurately', () => {

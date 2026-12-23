@@ -57,7 +57,9 @@ export interface PersistentSnapshotInput {
 }
 
 export function buildPersistentSnapshot(input: PersistentSnapshotInput): PersistentAppSnapshot {
-  const safeDrives = stripPlaintextPasswordsForStorage(input.smbDrives, Boolean(input.vaultMeta));
+  // Always strip plaintext SMB passwords so unencrypted credentials are never written
+  // to shared /Documents/ storage or snapshot mirrors, even when no Vault PIN is set.
+  const safeDrives = stripPlaintextPasswordsForStorage(input.smbDrives, true);
   const safeVault = input.vaultMeta ? sanitizeVaultMetaForLocalDevice(input.vaultMeta) || null : null;
   const compactSessions = input.sessionHistory.slice(0, 30).map(s => ({ ...s, logs: [] }));
 

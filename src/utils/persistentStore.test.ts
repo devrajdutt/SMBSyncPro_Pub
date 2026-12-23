@@ -99,6 +99,35 @@ test('buildPersistentSnapshot strips plaintext passwords when vault is active an
   assert.equal(parsed?.vaultMeta?.authMethod, 'pin');
 });
 
+test('buildPersistentSnapshot strips plaintext passwords even when vault is not configured', () => {
+  const snapshot = buildPersistentSnapshot({
+    smbDrives: [SAMPLE_DRIVE, { ...SAMPLE_DRIVE, id: 'drv_guest', isGuest: true, password: 'ShouldAlsoBeStripped' }],
+    activeDriveId: 'drv_1',
+    vaultMeta: null,
+    jobs: [SAMPLE_JOB],
+    settings: DEFAULT_SETTINGS,
+    deviceStorage: {
+      totalBytes: 128e9,
+      freeBytes: 27e9,
+      usedBytes: 101e9,
+      isRealDevice: true,
+      source: 'android_native',
+    },
+    backgroundDaemonActive: true,
+    isDemoMode: false,
+    allLogs: [],
+    sessionHistory: [],
+  });
+
+  const serialized = JSON.stringify(snapshot);
+  assert.equal(serialized.includes('TopSecretDrivePassword!'), false);
+  assert.equal(serialized.includes('ShouldAlsoBeStripped'), false);
+  assert.equal(snapshot.smbDrives[0].password, undefined);
+  assert.equal(snapshot.smbDrives[0].hasPassword, true);
+  assert.equal(snapshot.smbDrives[1].password, undefined);
+  assert.equal(snapshot.smbDrives[1].hasPassword, false);
+});
+
 test('parsePersistentSnapshot rejects invalid or corrupt strings cleanly', () => {
   assert.equal(parsePersistentSnapshot(null), null);
   assert.equal(parsePersistentSnapshot(''), null);
