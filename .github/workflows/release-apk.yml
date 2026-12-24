@@ -53,6 +53,22 @@ jobs:
           python3 -m unittest discover -s scripts
           npm run lint
 
+      - name: Run Java SMB encryption refusal behavior test
+        run: |
+          TMP_TEST="$(mktemp -d)"
+          python3 -c "
+          import re, pathlib
+          src = pathlib.Path('scripts/compile_real_apk.py').read_text()
+          m = re.search(r\"native_core_path = .*?ncf\.write\(r'''(.*?)'''\)\", src, re.S)
+          assert m, 'NativeCore.java block not found'
+          out = pathlib.Path('$TMP_TEST/com/smbsyncpro/backup')
+          out.mkdir(parents=True, exist_ok=True)
+          (out / 'NativeCore.java').write_text(m.group(1))
+          "
+          CP="/usr/lib/android-sdk/platforms/android-23/android.jar:$(echo scripts/android_libs/*.jar | tr ' ' ':')"
+          javac -source 8 -target 8 -cp "$CP" -d "$TMP_TEST/classes" "$TMP_TEST/com/smbsyncpro/backup/NativeCore.java" scripts/SmbEncryptionRefusalTest.java
+          java -cp "$TMP_TEST/classes:$CP" SmbEncryptionRefusalTest
+
       - name: Determine APK version & tag
         id: meta
         shell: bash

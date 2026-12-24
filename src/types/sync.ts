@@ -376,6 +376,15 @@ export interface PhoneBackupPermissionStatus {
   isDefaultSmsApp: boolean;
 }
 
+export interface WifiSsidPermissionStatus {
+  isNative: boolean;
+  sdkInt?: number;
+  fineLocationGranted: boolean;
+  coarseLocationGranted: boolean;
+  backgroundLocationGranted: boolean;
+  readyForBackground: boolean;
+}
+
 export interface PhoneSnapshotCounts {
   contacts: number;
   smsMessages: number;

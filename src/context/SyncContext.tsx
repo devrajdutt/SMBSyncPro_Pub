@@ -17,6 +17,7 @@ import {
   SyncOutcomeSummary,
   ScanDiagnostics,
   PhoneBackupPermissionStatus,
+  WifiSsidPermissionStatus,
   PhoneSystemSnapshotSummary,
   PhoneSystemSnapshotRestoreResult,
   RestoreTargetMode,
@@ -114,6 +115,7 @@ import {
   uploadNativeFileToSmb,
   listNativeSmbDirectory,
   deleteNativeSmbFile,
+  moveNativeSmbFileToTrash,
   downloadNativeSmbFile,
   reconcileRemoteListingWithScan,
   filterRemoteFilesForTarget,
@@ -146,6 +148,8 @@ import {
   getPhoneBackupPermissionStatusNative,
   requestPhoneBackupPermissionsNative,
   openWriteSystemSettingsNative,
+  getWifiSsidPermissionStatusNative,
+  requestWifiSsidPermissionsNative,
   exportPhoneSystemSnapshotNative,
   readRemoteTextFileNative,
   restoreSmbFileToPhoneNative,
@@ -160,6 +164,11 @@ import {
   RestoreCandidateItem,
   parsePhoneSystemSnapshotText,
 } from '../utils/restorePlanner';
+import {
+  PlaintextSnapshotArtifact,
+  PlaintextSnapshotScanResult,
+  identifyPlaintextSnapshotArtifacts,
+} from '../utils/snapshotSecurity';
 import {
   TailscaleConnectionOutcome,
   TailscalePolicy,
@@ -208,6 +217,15 @@ interface ConflictPromptData {
   remoteFile: FileItem;
   operation: PlannedOperation;
   resolve: (choice: 'keep_local' | 'keep_remote' | 'keep_both') => void;
+}
+
+interface MirrorDeleteConfirmData {
+  deleteCount: number;
+  totalRemoteCount: number;
+  percentLabel: string;
+  samplePaths: string[];
+  jobName?: string;
+  resolve: (proceed: boolean) => void;
 }
 
 interface SyncContextType {
@@ -314,6 +332,8 @@ interface SyncContextType {
   // Conflicts
   pendingConflict: ConflictPromptData | null;
   resolveConflictPrompt: (choice: 'keep_local' | 'keep_remote' | 'keep_both') => void;
+  pendingMirrorDeleteConfirm: MirrorDeleteConfirmData | null;
+  resolveMirrorDeleteConfirm: (proceed: boolean) => void;
 
   // Sync Jobs & Schedules
   jobs: SyncJob[];
@@ -388,6 +408,18 @@ interface SyncContextType {
   refreshPhoneBackupPermissionStatus: () => PhoneBackupPermissionStatus;
   requestPhoneBackupPermissionsNow: () => boolean;
   openWriteSystemSettingsNow: () => boolean;
+  wifiSsidPermissionStatus: WifiSsidPermissionStatus;
+  refreshWifiSsidPermissionStatus: () => WifiSsidPermissionStatus;
+  requestWifiSsidPermissionsNow: (backgroundStep?: boolean) => boolean;
+  scanPlaintextSnapshotArtifacts: (driveId?: string) => Promise<{
+    success: boolean;
+    result?: PlaintextSnapshotScanResult;
+    error?: string;
+  }>;
+  deletePlaintextSnapshotArtifacts: (
+    artifacts: PlaintextSnapshotArtifact[],
+    driveId?: string
+  ) => Promise<{ deletedCount: number; failedCount: number; errors: string[] }>;
   restoreProgress: RestoreSessionProgress;
   scanDriveForRestore: (driveId?: string) => Promise<{
     success: boolean;
@@ -586,6 +618,8 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
   });
 
   const [pendingConflict, setPendingConflict] = useState<ConflictPromptData | null>(null);
+  const [pendingMirrorDeleteConfirm, setPendingMirrorDeleteConfirm] =
+    useState<MirrorDeleteConfirmData | null>(null);
 
   // Network environment state
   const [isWifiConnected, setIsWifiConnected] = useState<boolean>(true);
@@ -603,6 +637,8 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const lastSkipNotificationRef = useRef<Record<string, number>>({});
   const [phoneBackupPermissionStatus, setPhoneBackupPermissionStatus] =
     useState<PhoneBackupPermissionStatus>(() => getPhoneBackupPermissionStatusNative());
+  const [wifiSsidPermissionStatus, setWifiSsidPermissionStatus] =
+    useState<WifiSsidPermissionStatus>(() => getWifiSsidPermissionStatusNative());
   const [restoreProgress, setRestoreProgress] = useState<RestoreSessionProgress>({
     status: 'idle',
     totalFiles: 0,
@@ -2988,6 +3024,74 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     restoreCancelRef.current = true;
   };
 
+  const refreshWifiSsidPermissionStatus = (): WifiSsidPermissionStatus => {
+    const status = getWifiSsidPermissionStatusNative();
+    setWifiSsidPermissionStatus(status);
+    return status;
+  };
+
+  const requestWifiSsidPermissionsNow = (backgroundStep = false): boolean => {
+    const ok = requestWifiSsidPermissionsNative(backgroundStep);
+    setTimeout(() => refreshWifiSsidPermissionStatus(), 1200);
+    return ok;
+  };
+
+  const scanPlaintextSnapshotArtifacts = async (
+    driveId?: string
+  ): Promise<{ success: boolean; result?: PlaintextSnapshotScanResult; error?: string }> => {
+    const targetDrive = (driveId ? smbDrives.find(d => d.id === driveId) : null) || activeDrive;
+    if (!targetDrive) {
+      return { success: false, error: 'No SMB drive configured.' };
+    }
+    if (!isRealSmbBridgeAvailable()) {
+      return {
+        success: false,
+        error: 'Scanning remote SMB snapshots requires the installed Android APK.',
+      };
+    }
+    const pwCheck = resolveDriveAccessPassword(targetDrive);
+    if (!pwCheck.ok) {
+      return { success: false, error: pwCheck.error };
+    }
+    const scanRes = await scanDriveForRestore(targetDrive.id);
+    if (!scanRes.success) {
+      return { success: false, error: scanRes.error || 'Failed scanning SMB share for snapshots.' };
+    }
+    const result = await identifyPlaintextSnapshotArtifacts({
+      entries: scanRes.entries,
+      readText: (sharePath) => readRemoteTextFileNative(targetDrive, pwCheck.password, sharePath),
+    });
+    return { success: true, result };
+  };
+
+  const deletePlaintextSnapshotArtifacts = async (
+    artifacts: PlaintextSnapshotArtifact[],
+    driveId?: string
+  ): Promise<{ deletedCount: number; failedCount: number; errors: string[] }> => {
+    const targetDrive = (driveId ? smbDrives.find(d => d.id === driveId) : null) || activeDrive;
+    if (!targetDrive) {
+      return { deletedCount: 0, failedCount: artifacts.length, errors: ['No SMB drive configured.'] };
+    }
+    const pwCheck = resolveDriveAccessPassword(targetDrive);
+    if (!pwCheck.ok) {
+      return { deletedCount: 0, failedCount: artifacts.length, errors: [pwCheck.error] };
+    }
+    let deletedCount = 0;
+    let failedCount = 0;
+    const errors: string[] = [];
+    for (const item of artifacts) {
+      // Permanently delete plaintext snapshot/VCF files so sensitive unencrypted data does not linger in .smb_trash
+      const res = await deleteNativeSmbFile(targetDrive, pwCheck.password, item.sharePath, true);
+      if (res.success) {
+        deletedCount++;
+      } else {
+        failedCount++;
+        errors.push(`${item.sharePath}: ${res.error || 'Delete failed'}`);
+      }
+    }
+    return { deletedCount, failedCount, errors };
+  };
+
   const scanDriveForRestore = async (
     driveId?: string
   ): Promise<{ success: boolean; entries: NativeSmbRemoteEntry[]; error?: string }> => {
@@ -3335,6 +3439,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
       refreshTailscaleStatus();
       refreshNotificationStatus();
       refreshPhoneBackupPermissionStatus();
+      refreshWifiSsidPermissionStatus();
       reconcileNativeBackgroundRuns();
       refreshBackgroundSchedulerStatus();
     };
@@ -3485,6 +3590,13 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (pendingConflict) {
       pendingConflict.resolve(choice);
       setPendingConflict(null);
+    }
+  };
+
+  const resolveMirrorDeleteConfirm = (proceed: boolean) => {
+    if (pendingMirrorDeleteConfirm) {
+      pendingMirrorDeleteConfirm.resolve(proceed);
+      setPendingMirrorDeleteConfirm(null);
     }
   };
 
@@ -4048,9 +4160,36 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         mode === 'mirror'
           ? evaluateMirrorDeleteSafety(plannedDeleteOps.length, scopedTargetRemote.length)
           : null;
-      const mirrorDeletesBlocked = Boolean(
+      let mirrorDeletesBlocked = Boolean(
         mirrorSafety?.exceedsThreshold && !overrides?.confirmLargeMirrorDelete
       );
+
+      // On foreground manual Mirror runs, show an interactive confirmation modal before removing >10% of files.
+      if (mirrorDeletesBlocked && mirrorSafety && !overrides?.skipGlobalEnvChecks) {
+        setActiveSession(prev =>
+          prev
+            ? {
+                ...prev,
+                status: 'paused',
+                currentFile: `Waiting for confirmation before moving ${mirrorSafety.deleteCount} remote files (${mirrorSafety.percentLabel}) to .smb_trash`,
+              }
+            : null
+        );
+        const approved = await new Promise<boolean>(resolve => {
+          setPendingMirrorDeleteConfirm({
+            deleteCount: mirrorSafety.deleteCount,
+            totalRemoteCount: mirrorSafety.totalRemoteCount,
+            percentLabel: mirrorSafety.percentLabel,
+            samplePaths: plannedDeleteOps.slice(0, 8).map(op => op.file.path),
+            jobName: effectiveJobName,
+            resolve,
+          });
+        });
+        if (approved) {
+          mirrorDeletesBlocked = false;
+        }
+        setActiveSession(prev => (prev ? { ...prev, status: 'running' } : null));
+      }
 
       const activeOps = operations.filter(o => o.type !== 'SKIP');
       const totalBytesToTransfer = activeOps.reduce(
@@ -4295,13 +4434,14 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         setActiveSession(prev => prev ? {
           ...prev,
-          currentFile: `Deleting remote mirror: ${op.file.name}`,
+          currentFile: `Moving to .smb_trash: ${op.file.name}`,
           currentFileProgress: 50,
           currentFileChecksumStatus: 'transferring',
         } : null);
 
+        let movedTrashPath = '';
         if (nativeSmb) {
-          const delRes = await deleteNativeSmbFile(
+          const delRes = await moveNativeSmbFileToTrash(
             targetDrive,
             pwCheck.password,
             op.file.smbFullPath || op.file.path,
@@ -4325,7 +4465,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
               retries: 0,
               durationMs: 0,
               status: 'error',
-              errorMessage: delRes.error || 'SMB remote file deletion failed.',
+              errorMessage: delRes.error || 'Moving remote file to .smb_trash failed.',
               jobName: effectiveJobName,
               folderGroup: folderGroupLabel,
             };
@@ -4338,6 +4478,7 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
               } : null);
               continue;
             }
+            movedTrashPath = delRes.trashPath || '';
           } else {
             await new Promise(r => setTimeout(r, 120));
           }
@@ -4354,12 +4495,15 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
             filePath: formatSmbUncPath(targetDrive, op.file.path),
             fileSize: op.file.size,
             action: 'deleted_remote',
-            sourceChecksum: 'DELETED',
-            destinationChecksum: 'DELETED',
+            sourceChecksum: 'TRASHED',
+            destinationChecksum: movedTrashPath || '.smb_trash',
             checksumVerified: true,
             retries: 0,
             durationMs: 80,
             status: 'warning',
+            reason: movedTrashPath
+              ? `Moved to .smb_trash (${movedTrashPath})`
+              : 'Moved to timestamped .smb_trash (non-overwriting).',
           };
           sessionLogs.unshift(logEntry);
 
@@ -5752,6 +5896,8 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         exportLogs,
         pendingConflict,
         resolveConflictPrompt,
+        pendingMirrorDeleteConfirm,
+        resolveMirrorDeleteConfirm,
         jobs,
         addSyncJob,
         updateSyncJob,
@@ -5800,6 +5946,11 @@ export const SyncProvider: React.FC<{ children: React.ReactNode }> = ({ children
         refreshPhoneBackupPermissionStatus,
         requestPhoneBackupPermissionsNow,
         openWriteSystemSettingsNow,
+        wifiSsidPermissionStatus,
+        refreshWifiSsidPermissionStatus,
+        requestWifiSsidPermissionsNow,
+        scanPlaintextSnapshotArtifacts,
+        deletePlaintextSnapshotArtifacts,
         restoreProgress,
         scanDriveForRestore,
         snapshotEncryptionPassword,

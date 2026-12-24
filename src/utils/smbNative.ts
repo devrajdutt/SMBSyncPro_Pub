@@ -480,6 +480,43 @@ export async function deleteNativeSmbFile(
   }
 }
 
+export async function moveNativeSmbFileToTrash(
+  drive: SMBDriveConfig,
+  resolvedPassword: string | null,
+  fileOrSharePath: string,
+  alreadyShareRelative = false
+): Promise<NativeSmbDeleteResult & { trashPath?: string }> {
+  const bridge = getBridge();
+  if (!bridge || (typeof bridge.smbMoveRemoteFileToTrash !== 'function' && !hasAsyncAndroidBridge())) {
+    return { success: false, error: 'Native Android SMB trash move bridge is unavailable.' };
+  }
+
+  try {
+    const shareRelPath = alreadyShareRelative
+      ? fileOrSharePath.replace(/^\/+/, '')
+      : buildShareRelativePath(drive.folderPath, fileOrSharePath);
+    const baseFolder = (drive.folderPath || '').replace(/^\/+|\/+$/g, '');
+    const payload = serializeDrivePayload(drive, resolvedPassword);
+    const raw = await invokeAndroidAsync(
+      'smbMoveRemoteFileToTrash',
+      [payload, baseFolder, shareRelPath],
+      () => bridge.smbMoveRemoteFileToTrash(payload, baseFolder, shareRelPath),
+      45000
+    );
+    const parsed = JSON.parse(raw || '{}');
+    return {
+      success: Boolean(parsed.success),
+      trashPath: typeof parsed.trashPath === 'string' ? parsed.trashPath : undefined,
+      error: parsed.error,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Moving SMB file to .smb_trash failed.',
+    };
+  }
+}
+
 export async function downloadNativeSmbFile(
   drive: SMBDriveConfig,
   resolvedPassword: string | null,
@@ -1604,6 +1641,45 @@ export function openWriteSystemSettingsNative(): boolean {
   if (bridge && typeof bridge.openWriteSystemSettings === 'function') {
     try {
       return Boolean(bridge.openWriteSystemSettings());
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function getWifiSsidPermissionStatusNative(): import('../types/sync').WifiSsidPermissionStatus {
+  const bridge = getBridge();
+  if (bridge && bridge.isNativeAndroid?.() && typeof bridge.getWifiSsidPermissionStatus === 'function') {
+    try {
+      const raw = JSON.parse(bridge.getWifiSsidPermissionStatus() || '{}');
+      return {
+        isNative: Boolean(raw.isNative),
+        sdkInt: typeof raw.sdkInt === 'number' ? raw.sdkInt : undefined,
+        fineLocationGranted: Boolean(raw.fineLocationGranted),
+        coarseLocationGranted: Boolean(raw.coarseLocationGranted),
+        backgroundLocationGranted: Boolean(raw.backgroundLocationGranted),
+        readyForBackground: Boolean(raw.readyForBackground),
+      };
+    } catch {
+      // Fallback below
+    }
+  }
+  return {
+    isNative: false,
+    fineLocationGranted: false,
+    coarseLocationGranted: false,
+    backgroundLocationGranted: false,
+    readyForBackground: false,
+  };
+}
+
+export function requestWifiSsidPermissionsNative(backgroundStep = false): boolean {
+  const bridge = getBridge();
+  if (bridge && typeof bridge.requestWifiSsidPermissions === 'function') {
+    try {
+      bridge.requestWifiSsidPermissions(Boolean(backgroundStep));
+      return true;
     } catch {
       return false;
     }

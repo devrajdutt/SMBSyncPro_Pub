@@ -11,6 +11,7 @@ import { SettingsView } from './components/SettingsView';
 import { AuditLogsView } from './components/AuditLogsView';
 import { MediaVaultView } from './components/MediaVaultView';
 import { ConflictModal } from './components/ConflictModal';
+import { MirrorDeleteConfirmModal } from './components/MirrorDeleteConfirmModal';
 import { ApkDownloadModal } from './components/ApkDownloadModal';
 import { UserGuideModal } from './components/UserGuideModal';
 import { ReleaseNotesModal } from './components/ReleaseNotesModal';
@@ -164,6 +165,9 @@ function AppShell() {
 
       {/* Global interactive conflict resolution modal */}
       <ConflictModal />
+
+      {/* Global Mirror >10% deletion confirmation modal */}
+      <MirrorDeleteConfirmModal />
 
       {/* Optional Interactive User Guide Modal */}
       <ErrorBoundary fallbackTitle="User Guide">

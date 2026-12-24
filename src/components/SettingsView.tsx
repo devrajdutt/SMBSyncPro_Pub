@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { useSync } from '../context/SyncContext';
 import { SyncMode, ConflictPolicy, ChecksumAlgorithm, PhoneBackupOptions } from '../types/sync';
+import { evaluateTrustedWifiReadiness } from '../utils/snapshotSecurity';
 import { ConfigBackupPanel } from './ConfigBackupPanel';
 import { VaultSecurityPanel } from './VaultSecurityPanel';
 import { AppUpdatesPanel } from './AppUpdatesPanel';
@@ -83,6 +84,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     phoneBackupPermissionStatus,
     requestPhoneBackupPermissionsNow,
     openWriteSystemSettingsNow,
+    wifiSsidPermissionStatus,
+    requestWifiSsidPermissionsNow,
+    scanPlaintextSnapshotArtifacts,
+    deletePlaintextSnapshotArtifacts,
     backgroundSchedulerStatus,
     rescheduleBackgroundSyncNow,
     openBatteryOptimizationSettingsNow,
@@ -110,6 +115,72 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     type: 'success' | 'error' | 'info';
     message: string;
   } | null>(null);
+  const [plaintextScanBusy, setPlaintextScanBusy] = React.useState(false);
+  const [plaintextDeleteBusy, setPlaintextDeleteBusy] = React.useState(false);
+  const [plaintextScanFeedback, setPlaintextScanFeedback] = React.useState<{
+    message: string;
+    type: 'info' | 'success' | 'error';
+  } | null>(null);
+  const [plaintextFound, setPlaintextFound] = React.useState<
+    Array<{ sharePath: string; name: string; size: number; kind: 'snapshot_json' | 'contacts_vcf' }>
+  >([]);
+  const [encryptedSnapshotsKept, setEncryptedSnapshotsKept] = React.useState<number>(0);
+
+  const trustedWifiReadiness = React.useMemo(
+    () =>
+      evaluateTrustedWifiReadiness({
+        trustedWifiSsids: settings.trustedWifiSsids,
+        isNative: wifiSsidPermissionStatus.isNative,
+        sdkInt: wifiSsidPermissionStatus.sdkInt,
+        fineLocationGranted: wifiSsidPermissionStatus.fineLocationGranted,
+        backgroundLocationGranted: wifiSsidPermissionStatus.backgroundLocationGranted,
+      }),
+    [settings.trustedWifiSsids, wifiSsidPermissionStatus]
+  );
+
+  const handleScanPlaintextSnapshots = async () => {
+    setPlaintextScanBusy(true);
+    setPlaintextScanFeedback(null);
+    const res = await scanPlaintextSnapshotArtifacts();
+    setPlaintextScanBusy(false);
+    if (!res.success || !res.result) {
+      setPlaintextFound([]);
+      setPlaintextScanFeedback({ type: 'error', message: res.error || 'Could not scan SMB snapshots.' });
+      return;
+    }
+    setPlaintextFound(res.result.plaintextArtifacts);
+    setEncryptedSnapshotsKept(res.result.encryptedSnapshotCount);
+    if (res.result.plaintextArtifacts.length === 0) {
+      setPlaintextScanFeedback({
+        type: 'success',
+        message: `No older plaintext snapshots or Contacts.vcf files found (${res.result.encryptedSnapshotCount} encrypted snapshot(s) kept safely).`,
+      });
+    } else {
+      setPlaintextScanFeedback({
+        type: 'info',
+        message: `Found ${res.result.plaintextArtifacts.length} unencrypted file(s). ${res.result.encryptedSnapshotCount} encrypted snapshot(s) will NOT be touched.`,
+      });
+    }
+  };
+
+  const handleDeletePlaintextSnapshots = async () => {
+    if (plaintextFound.length === 0) return;
+    setPlaintextDeleteBusy(true);
+    const res = await deletePlaintextSnapshotArtifacts(plaintextFound);
+    setPlaintextDeleteBusy(false);
+    if (res.failedCount === 0) {
+      setPlaintextFound([]);
+      setPlaintextScanFeedback({
+        type: 'success',
+        message: `Deleted ${res.deletedCount} older plaintext file(s) permanently.`,
+      });
+    } else {
+      setPlaintextScanFeedback({
+        type: 'error',
+        message: `Deleted ${res.deletedCount}, failed ${res.failedCount}: ${res.errors[0] || 'SMB error'}`,
+      });
+    }
+  };
 
   const handleGrantNotificationPermission = async () => {
     setNotifFeedback(null);
@@ -565,10 +636,65 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <p className="text-[11px] text-amber-300">Enter at least 6 characters.</p>
               )}
               <p className="text-[11px] text-slate-400">
-                Note: Keep this password safe. If forgotten, encrypted snapshots cannot be recovered.
+                When encryption is on, plaintext <span className="font-mono text-slate-200">Contacts.vcf</span> is skipped — your contacts are stored inside the encrypted snapshot. Keep this password safe; forgotten passwords cannot be recovered.
               </p>
             </div>
           )}
+
+          <div className="pt-2 border-t border-slate-800 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-300 font-medium">
+                Older unencrypted snapshots or <span className="font-mono">Contacts.vcf</span> on SMB?
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleScanPlaintextSnapshots()}
+                disabled={plaintextScanBusy || plaintextDeleteBusy}
+                className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 text-[11px] font-semibold transition disabled:opacity-50"
+              >
+                {plaintextScanBusy ? 'Scanning...' : 'Scan for Plaintext Snapshots'}
+              </button>
+            </div>
+            {plaintextScanFeedback && (
+              <p
+                className={`text-[11px] ${
+                  plaintextScanFeedback.type === 'error'
+                    ? 'text-rose-300'
+                    : plaintextScanFeedback.type === 'success'
+                    ? 'text-emerald-300'
+                    : 'text-amber-200'
+                }`}
+              >
+                {plaintextScanFeedback.message}
+              </p>
+            )}
+            {plaintextFound.length > 0 && (
+              <div className="p-2.5 rounded-lg bg-slate-950 border border-amber-500/40 space-y-2">
+                <ul className="max-h-32 overflow-y-auto space-y-1 font-mono text-[10px] text-slate-300">
+                  {plaintextFound.map(item => (
+                    <li key={item.sharePath} className="truncate">
+                      {item.sharePath}
+                    </li>
+                  ))}
+                </ul>
+                <button
+                  type="button"
+                  onClick={() => void handleDeletePlaintextSnapshots()}
+                  disabled={plaintextDeleteBusy}
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold transition disabled:opacity-50"
+                >
+                  {plaintextDeleteBusy
+                    ? 'Deleting...'
+                    : `Delete ${plaintextFound.length} Plaintext File${plaintextFound.length === 1 ? '' : 's'} Permanently`}
+                </button>
+                {encryptedSnapshotsKept > 0 && (
+                  <p className="text-[10px] text-emerald-300">
+                    {encryptedSnapshotsKept} encrypted snapshot(s) are protected and will be kept.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         <p className="text-[11px] text-slate-400 leading-relaxed bg-slate-900/50 border border-slate-700/60 rounded-xl p-3">
@@ -944,8 +1070,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400"
             />
             <p className="text-[11px] text-slate-400 leading-snug">
-              Comma-separated Wi-Fi network names allowed for unattended background syncs. Android requires Location permission to read the connected SSID; leave blank if you use Tailscale or trust any Wi-Fi.
+              Comma-separated Wi-Fi network names allowed for unattended background syncs. Android hides the Wi-Fi name (SSID) behind Location permission — this app does not track or store your GPS location, it only checks the connected Wi-Fi name.
             </p>
+            {trustedWifiReadiness.requiresPermission && trustedWifiReadiness.warning && (
+              <div className="p-3 rounded-lg bg-amber-950/40 border border-amber-500/40 text-[11px] text-amber-200 space-y-2">
+                <p>{trustedWifiReadiness.warning}</p>
+                <div className="flex flex-wrap gap-2">
+                  {trustedWifiReadiness.needsForegroundStep && (
+                    <button
+                      type="button"
+                      onClick={() => requestWifiSsidPermissionsNow(false)}
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold transition"
+                    >
+                      Allow Location (Step 1)
+                    </button>
+                  )}
+                  {!trustedWifiReadiness.needsForegroundStep && trustedWifiReadiness.needsBackgroundStep && (
+                    <button
+                      type="button"
+                      onClick={() => requestWifiSsidPermissionsNow(true)}
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold transition"
+                    >
+                      Allow All the Time (Step 2)
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            {(settings.trustedWifiSsids || []).length > 0 &&
+              wifiSsidPermissionStatus.isNative &&
+              !trustedWifiReadiness.requiresPermission && (
+                <p className="text-[11px] text-emerald-300">
+                  Location permission granted — background jobs can verify your trusted Wi-Fi SSID.
+                </p>
+              )}
           </div>
 
           {/* Interactive Network Drop Simulator Toggle */}

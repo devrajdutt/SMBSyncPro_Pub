@@ -243,6 +243,9 @@ def build_apk():
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
@@ -1355,6 +1358,57 @@ public final class NativeCore {
         return trashDir + "\\" + stem + "." + ts + ext;
     }
 
+    public static String moveRemoteFileToTrash(DiskShare smbShare, String baseFolder, String remSmbPath, long timestampMs) throws Exception {
+        String cleanSource = toSmbBackslashPath(remSmbPath);
+        if (cleanSource.isEmpty() || !smbShare.fileExists(cleanSource)) {
+            return "";
+        }
+        String baseTrashPath = buildUniqueTrashPath(baseFolder, cleanSource, timestampMs);
+        String trashPath = baseTrashPath;
+        int suffix = 1;
+        while (smbShare.fileExists(trashPath) && suffix < 1000) {
+            int dot = baseTrashPath.lastIndexOf('.');
+            int slash = baseTrashPath.lastIndexOf('\\');
+            if (dot > slash) {
+                trashPath = baseTrashPath.substring(0, dot) + "_" + suffix + baseTrashPath.substring(dot);
+            } else {
+                trashPath = baseTrashPath + "_" + suffix;
+            }
+            suffix++;
+        }
+        int lastSlash = trashPath.lastIndexOf('\\');
+        if (lastSlash > 0) {
+            ensureRemoteDirectories(smbShare, trashPath.substring(0, lastSlash));
+        }
+        try (com.hierynomus.smbj.share.File rf = smbShare.openFile(
+                cleanSource,
+                EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ, AccessMask.GENERIC_WRITE),
+                EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                SMB2ShareAccess.ALL,
+                SMB2CreateDisposition.FILE_OPEN,
+                EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))) {
+            rf.rename(trashPath, false);
+        }
+        return trashPath;
+    }
+
+    public static void enforceSessionEncryption(Session session, boolean allowUnencrypted) {
+        if (allowUnencrypted) return;
+        boolean encrypted = false;
+        try {
+            encrypted = (session != null && session.shouldEncryptData());
+        } catch (Exception ignored) {
+            encrypted = false;
+        }
+        if (!encrypted) {
+            try { if (session != null) session.close(); } catch (Exception ignored) {}
+            throw new SecurityException(
+                "SMB server negotiated an unencrypted session, but SMB 3 encryption is required for this drive. " +
+                "Enable SMB 3 encryption on the server or explicitly opt out on this drive."
+            );
+        }
+    }
+
     public static SmbConfig buildSmbConfig(String dialectName, boolean allowUnencryptedSmb) {
         SmbConfig.Builder builder = SmbConfig.builder()
                 .withSecurityProvider(new BCSecurityProvider())
@@ -1442,6 +1496,7 @@ public final class NativeCore {
                 attemptClient = new SMBClient(buildSmbConfig(dialect, allowUnencrypted));
                 attemptConn = attemptClient.connect(host, port);
                 Session attemptSession = attemptConn.authenticate(authCtx);
+                enforceSessionEncryption(attemptSession, allowUnencrypted);
                 return new Object[]{ attemptClient, attemptConn, attemptSession };
             } catch (Exception ex) {
                 try { if (attemptConn != null) attemptConn.close(); } catch (Exception ignored) {}
@@ -3182,29 +3237,7 @@ public final class NativeSyncRunner {
                                 String remSmbPath = NativeCore.toSmbBackslashPath(remObj.optString("smbPath", ""));
                                 try {
                                     if (toTrash) {
-                                        String baseTrashPath = NativeCore.buildUniqueTrashPath(effectiveFolder, remSmbPath, trashTs);
-                                        String trashPath = baseTrashPath;
-                                        int suffix = 1;
-                                        while (smbShare.fileExists(trashPath) && suffix < 1000) {
-                                            int dot = baseTrashPath.lastIndexOf('.');
-                                            int slash = baseTrashPath.lastIndexOf('\\');
-                                            if (dot > slash) {
-                                                trashPath = baseTrashPath.substring(0, dot) + "_" + suffix + baseTrashPath.substring(dot);
-                                            } else {
-                                                trashPath = baseTrashPath + "_" + suffix;
-                                            }
-                                            suffix++;
-                                        }
-                                        NativeCore.ensureRemoteDirectories(smbShare, trashPath.substring(0, trashPath.lastIndexOf('\\')));
-                                        try (com.hierynomus.smbj.share.File rf = smbShare.openFile(
-                                                remSmbPath,
-                                                EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ, AccessMask.GENERIC_WRITE),
-                                                EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
-                                                SMB2ShareAccess.ALL,
-                                                SMB2CreateDisposition.FILE_OPEN,
-                                                EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))) {
-                                            rf.rename(trashPath, false);
-                                        }
+                                        NativeCore.moveRemoteFileToTrash(smbShare, effectiveFolder, remSmbPath, trashTs);
                                     } else {
                                         smbShare.rm(remSmbPath);
                                     }
@@ -3497,6 +3530,8 @@ public class MainActivity extends Activity {
     private static final int STORAGE_PERMISSION_REQUEST_CODE = 2004;
     private static final int NOTIFICATION_PERMISSION_REQUEST_CODE = 2005;
     private static final int PHONE_BACKUP_PERMISSION_REQUEST_CODE = 2006;
+    private static final int WIFI_LOCATION_PERMISSION_REQUEST_CODE = 2007;
+    private static final int WIFI_BG_LOCATION_PERMISSION_REQUEST_CODE = 2008;
     private static final String PERSIST_PREFS = "smb_sync_persistent_store";
     private static final String PERSIST_PREF_KEY = "config_json";
     private static final String PERSIST_PREF_SAVED_AT_KEY = "saved_at";
@@ -4250,6 +4285,7 @@ public class MainActivity extends Activity {
                 attemptClient = new SMBClient(buildSmbConfig(dialect, allowUnencrypted));
                 attemptConn = attemptClient.connect(host, port);
                 Session attemptSession = attemptConn.authenticate(authCtx);
+                NativeCore.enforceSessionEncryption(attemptSession, allowUnencrypted);
                 return new Object[]{ attemptClient, attemptConn, attemptSession };
             } catch (Exception ex) {
                 try { if (attemptConn != null) attemptConn.close(); } catch (Exception ignored) {}
@@ -4440,6 +4476,8 @@ public class MainActivity extends Activity {
                                 raw = self.smbUploadNativeFile(args.optString(0, "{}"), args.optString(1, ""), args.optString(2, ""), args.optString(3, ""));
                             } else if ("smbDeleteRemoteFile".equals(method)) {
                                 raw = self.smbDeleteRemoteFile(args.optString(0, "{}"), args.optString(1, ""));
+                            } else if ("smbMoveRemoteFileToTrash".equals(method)) {
+                                raw = self.smbMoveRemoteFileToTrash(args.optString(0, "{}"), args.optString(1, ""), args.optString(2, ""));
                             } else if ("smbDownloadRemoteFile".equals(method)) {
                                 raw = self.smbDownloadRemoteFile(args.optString(0, "{}"), args.optString(1, ""), args.optLong(2, 25L * 1024L * 1024L));
                             } else if ("smbComputeRemoteFileSha256".equals(method)) {
@@ -4456,6 +4494,8 @@ public class MainActivity extends Activity {
                                 raw = self.getPersistentStorageInfo();
                             } else if ("getPhoneBackupPermissionStatus".equals(method)) {
                                 raw = self.getPhoneBackupPermissionStatus();
+                            } else if ("getWifiSsidPermissionStatus".equals(method)) {
+                                raw = self.getWifiSsidPermissionStatus();
                             } else if ("exportPhoneSystemSnapshotToSmb".equals(method)) {
                                 raw = self.exportPhoneSystemSnapshotToSmb(args.optString(0, "{}"), args.optString(1, ""), args.optString(2, "{}"));
                             } else if ("smbRestoreFileToPhone".equals(method)) {
@@ -5981,6 +6021,49 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String smbMoveRemoteFileToTrash(String driveJson, String baseFolderPath, String remoteRelPath) {
+            JSONObject out = new JSONObject();
+            String host = "";
+            int port = 445;
+            String shareName = "";
+            SMBClient client = null;
+            Connection conn = null;
+            Session session = null;
+            DiskShare share = null;
+            try {
+                JSONObject cfg = new JSONObject(driveJson);
+                host = cfg.optString("host", "").trim();
+                port = cfg.optInt("port", 445);
+                if (port <= 0) port = 445;
+                shareName = cfg.optString("share", "").trim();
+                String dialect = cfg.optString("smbDialect", "SMB 3.1.1");
+                String cleanBase = toSmbBackslashPath(baseFolderPath);
+                String cleanFile = toSmbBackslashPath(remoteRelPath);
+
+                Object[] smbConn = openAuthenticatedSmbSession(dialect, host, port, cfg);
+                client = (SMBClient) smbConn[0];
+                conn = (Connection) smbConn[1];
+                session = (Session) smbConn[2];
+                share = (DiskShare) session.connectShare(shareName);
+
+                String trashPath = NativeCore.moveRemoteFileToTrash(share, cleanBase, cleanFile, System.currentTimeMillis());
+                out.put("success", true);
+                out.put("trashPath", toForwardSlashPath(trashPath));
+            } catch (Exception e) {
+                try {
+                    out.put("success", false);
+                    out.put("error", formatSmbException(e, host, port, shareName));
+                } catch (Exception ignored) {}
+            } finally {
+                try { if (share != null) share.close(); } catch (Exception ignored) {}
+                try { if (session != null) session.close(); } catch (Exception ignored) {}
+                try { if (conn != null) conn.close(); } catch (Exception ignored) {}
+                try { if (client != null) client.close(); } catch (Exception ignored) {}
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
         public String smbDownloadRemoteFile(String driveJson, String remoteRelPath, long maxBytes) {
             JSONObject out = new JSONObject();
             String host = "";
@@ -6374,6 +6457,53 @@ public class MainActivity extends Activity {
                         requestPermissions(perms, PHONE_BACKUP_PERMISSION_REQUEST_CODE);
                     } catch (Exception e) {
                         Log.w(TAG, "requestPhoneBackupPermissions error: " + e.getMessage());
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String getWifiSsidPermissionStatus() {
+            JSONObject obj = new JSONObject();
+            try {
+                boolean fine = hasPerm("android.permission.ACCESS_FINE_LOCATION");
+                boolean coarse = hasPerm("android.permission.ACCESS_COARSE_LOCATION");
+                boolean foregroundGranted = fine;
+                boolean backgroundGranted = Build.VERSION.SDK_INT < 29 || hasPerm("android.permission.ACCESS_BACKGROUND_LOCATION");
+                boolean readyForBackground = (Build.VERSION.SDK_INT < 27) || (foregroundGranted && backgroundGranted);
+                obj.put("isNative", true);
+                obj.put("sdkInt", Build.VERSION.SDK_INT);
+                obj.put("fineLocationGranted", fine);
+                obj.put("coarseLocationGranted", coarse);
+                obj.put("backgroundLocationGranted", backgroundGranted);
+                obj.put("readyForBackground", readyForBackground);
+            } catch (Exception ignored) {}
+            return obj.toString();
+        }
+
+        @JavascriptInterface
+        public void requestWifiSsidPermissions(final boolean backgroundStep) {
+            if (Build.VERSION.SDK_INT < 23) return;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (backgroundStep && Build.VERSION.SDK_INT >= 29) {
+                            requestPermissions(
+                                    new String[]{ "android.permission.ACCESS_BACKGROUND_LOCATION" },
+                                    WIFI_BG_LOCATION_PERMISSION_REQUEST_CODE
+                            );
+                        } else {
+                            requestPermissions(
+                                    new String[]{
+                                        "android.permission.ACCESS_FINE_LOCATION",
+                                        "android.permission.ACCESS_COARSE_LOCATION"
+                                    },
+                                    WIFI_LOCATION_PERMISSION_REQUEST_CODE
+                            );
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "requestWifiSsidPermissions error: " + e.getMessage());
                     }
                 }
             });
@@ -6943,7 +7073,8 @@ public class MainActivity extends Activity {
                 String vcfSha256 = "";
                 String vcfSmbPath = "";
                 int vcfBytesLen = 0;
-                if (incContacts && vcfBuilder.length() > 0) {
+                // Do NOT write plaintext Contacts.vcf when snapshot encryption is enabled; contacts are inside the encrypted JSON snapshot.
+                if (incContacts && !encryptSnapshot && vcfBuilder.length() > 0) {
                     byte[] vcfBytes = vcfBuilder.toString().getBytes(StandardCharsets.UTF_8);
                     vcfBytesLen = vcfBytes.length;
                     vcfSmbPath = snapshotDir + "\\Contacts.vcf";
