@@ -56,17 +56,50 @@ jobs:
       - name: Run Java SMB encryption refusal behavior test
         run: |
           TMP_TEST="$(mktemp -d)"
-          python3 -c "
-          import re, pathlib
-          src = pathlib.Path('scripts/compile_real_apk.py').read_text()
-          m = re.search(r\"native_core_path = .*?ncf\.write\(r'''(.*?)'''\)\", src, re.S)
+          trap 'rm -rf "$TMP_TEST"' EXIT
+          python3 - "$TMP_TEST" <<'PY'
+          import re, pathlib, sys
+          tmp_root = pathlib.Path(sys.argv[1])
+          src = pathlib.Path('scripts/compile_real_apk.py').read_text(encoding='utf-8')
+          m = re.search(r"native_core_path = .*?ncf\.write\(r'''(.*?)'''\)", src, re.S)
           assert m, 'NativeCore.java block not found'
-          out = pathlib.Path('$TMP_TEST/com/smbsyncpro/backup')
+          out = tmp_root / 'com' / 'smbsyncpro' / 'backup'
           out.mkdir(parents=True, exist_ok=True)
-          (out / 'NativeCore.java').write_text(m.group(1))
-          "
+          (out / 'NativeCore.java').write_text(m.group(1), encoding='utf-8')
+          # Minimal compile-only stubs for sibling classes referenced by unrelated NativeCore methods
+          (out / 'KeystoreVaultHelper.java').write_text(
+              'package com.smbsyncpro.backup;\n'
+              'import android.content.Context;\n'
+              'import org.json.JSONObject;\n'
+              'public final class KeystoreVaultHelper {\n'
+              '    private KeystoreVaultHelper() {}\n'
+              '    public static JSONObject getStatus(Context ctx) { return new JSONObject(); }\n'
+              '    public static JSONObject unsealMasterKey(Context ctx) { return new JSONObject(); }\n'
+              '}\n',
+              encoding='utf-8',
+          )
+          (out / 'MainActivity.java').write_text(
+              'package com.smbsyncpro.backup;\n'
+              'public class MainActivity extends android.app.Activity {}\n',
+              encoding='utf-8',
+          )
+          (out / 'R.java').write_text(
+              'package com.smbsyncpro.backup;\n'
+              'public final class R {\n'
+              '    public static final class drawable {\n'
+              '        public static final int ic_stat_sync = 1;\n'
+              '    }\n'
+              '}\n',
+              encoding='utf-8',
+          )
+          PY
           CP="/usr/lib/android-sdk/platforms/android-23/android.jar:$(echo scripts/android_libs/*.jar | tr ' ' ':')"
-          javac -source 8 -target 8 -cp "$CP" -d "$TMP_TEST/classes" "$TMP_TEST/com/smbsyncpro/backup/NativeCore.java" scripts/SmbEncryptionRefusalTest.java
+          javac -source 8 -target 8 -cp "$CP" -d "$TMP_TEST/classes" \
+            "$TMP_TEST/com/smbsyncpro/backup/NativeCore.java" \
+            "$TMP_TEST/com/smbsyncpro/backup/KeystoreVaultHelper.java" \
+            "$TMP_TEST/com/smbsyncpro/backup/MainActivity.java" \
+            "$TMP_TEST/com/smbsyncpro/backup/R.java" \
+            scripts/SmbEncryptionRefusalTest.java
           java -cp "$TMP_TEST/classes:$CP" SmbEncryptionRefusalTest
 
       - name: Determine APK version & tag
