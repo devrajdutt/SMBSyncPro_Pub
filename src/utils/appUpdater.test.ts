@@ -8,7 +8,9 @@ import {
   parseGitHubRepoSlug,
   parseVersionTuple,
   resolveUpdateConfig,
+  sanitizeHttpsUrl,
   selectApkReleaseAsset,
+  triggerNativeOrBrowserApkUpdate,
 } from './appUpdater';
 
 test('parseGitHubRepoSlug normalizes owner/repo slugs and full GitHub URLs', () => {
@@ -123,4 +125,32 @@ test('selectApkReleaseAsset and normalizeGitHubReleasePayload extract APK asset 
   assert.equal(release?.version, '2.5.1');
   assert.equal(release?.apkAsset?.name, 'SMB_SyncPro_v2.5.1.apk');
   assert.equal(release?.apkAsset?.size, 7890000);
+});
+
+test('appUpdater rejects javascript:, data:, and http: URLs in release metadata and downloads', async () => {
+  assert.equal(sanitizeHttpsUrl('javascript:alert(1)'), null);
+  assert.equal(sanitizeHttpsUrl('data:text/html,<script>alert(1)</script>'), null);
+  assert.equal(sanitizeHttpsUrl('http://github.com/a/b/releases/download/v2.5.1/app.apk'), null);
+  assert.equal(
+    sanitizeHttpsUrl('https://github.com/a/b/releases/download/v2.5.1/app.apk'),
+    'https://github.com/a/b/releases/download/v2.5.1/app.apk'
+  );
+
+  const rejectedRelease = normalizeGitHubReleasePayload({
+    tag_name: 'v2.9.9',
+    html_url: 'javascript:alert(1)',
+    assets: [
+      { name: 'evil.apk', size: 1000, browser_download_url: 'http://evil.example/evil.apk' },
+      { name: 'xss.apk', size: 1000, browser_download_url: 'javascript:alert(2)' },
+    ],
+  });
+  assert.equal(rejectedRelease?.htmlUrl, '');
+  assert.equal(rejectedRelease?.apkAsset, null);
+
+  const blocked = await triggerNativeOrBrowserApkUpdate(
+    { name: 'evil.apk', size: 1000, browserDownloadUrl: 'javascript:alert(1)' },
+    'v2.9.9'
+  );
+  assert.equal(blocked.started, false);
+  assert.match(blocked.message, /HTTPS/i);
 });

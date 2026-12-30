@@ -144,6 +144,29 @@ public class SmbEncryptionRefusalTest {
             throw new AssertionError("Unexpected trash path: " + tp);
         }
 
+        // 4. Verify SMB path traversal segments and NUL bytes are rejected
+        boolean blockedTraversal = false;
+        try {
+            NativeCore.toSmbBackslashPath("PhoneSync/../../secret.txt");
+        } catch (IllegalArgumentException ex) {
+            blockedTraversal = true;
+        }
+        if (!blockedTraversal) {
+            throw new AssertionError("Expected toSmbBackslashPath to reject '..' traversal segment");
+        }
+        boolean blockedNul = false;
+        try {
+            NativeCore.toSmbBackslashPath("PhoneSync/a\0b.txt");
+        } catch (IllegalArgumentException ex) {
+            blockedNul = true;
+        }
+        if (!blockedNul) {
+            throw new AssertionError("Expected toSmbBackslashPath to reject NUL byte");
+        }
+        if (!"DCIM\\photo..jpg".equals(NativeCore.toSmbBackslashPath("DCIM/photo..jpg"))) {
+            throw new AssertionError("Expected legitimate double-dot filename to be allowed");
+        }
+
         System.out.println("SmbEncryptionRefusalTest PASSED");
     }
 }

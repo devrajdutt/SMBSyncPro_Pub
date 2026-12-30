@@ -102,6 +102,22 @@ export function normalizeAiStudioBaseUrl(rawInput: string): string | null {
 }
 
 /**
+ * Validates that an external URL uses HTTPS and returns the normalized URL string, or null if unsafe.
+ */
+export function sanitizeHttpsUrl(rawInput: string | null | undefined): string | null {
+  const trimmed = (rawInput || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Normalizes a GitHub repository input from either "owner/repo" or "https://github.com/owner/repo(.git)".
  * Returns null if invalid.
  */
@@ -167,19 +183,25 @@ export function compareVersions(candidateVersion: string, currentVersion: string
 export function selectApkReleaseAsset(rawAssets: any[]): GitHubReleaseAsset | null {
   if (!Array.isArray(rawAssets)) return null;
   const apks = rawAssets
-    .filter(
-      a =>
-        a &&
-        typeof a.name === 'string' &&
-        a.name.toLowerCase().endsWith('.apk') &&
-        typeof a.browser_download_url === 'string'
-    )
-    .map(a => ({
-      name: a.name as string,
-      size: Number(a.size) || 0,
-      browserDownloadUrl: a.browser_download_url as string,
-      contentType: typeof a.content_type === 'string' ? a.content_type : undefined,
-    }));
+    .map((a): GitHubReleaseAsset | null => {
+      if (
+        !a ||
+        typeof a.name !== 'string' ||
+        !a.name.toLowerCase().endsWith('.apk') ||
+        typeof a.browser_download_url !== 'string'
+      ) {
+        return null;
+      }
+      const safeUrl = sanitizeHttpsUrl(a.browser_download_url);
+      if (!safeUrl) return null;
+      return {
+        name: a.name as string,
+        size: Number(a.size) || 0,
+        browserDownloadUrl: safeUrl,
+        ...(typeof a.content_type === 'string' ? { contentType: a.content_type } : {}),
+      };
+    })
+    .filter((a): a is GitHubReleaseAsset => a !== null);
 
   if (apks.length === 0) return null;
 
@@ -191,13 +213,14 @@ export function normalizeGitHubReleasePayload(raw: any): GitHubReleaseInfo | nul
   if (!raw || typeof raw !== 'object' || !raw.tag_name) return null;
   const tagName = String(raw.tag_name);
   const cleanVer = tagName.replace(/^v/i, '');
+  const safeHtmlUrl = sanitizeHttpsUrl(typeof raw.html_url === 'string' ? raw.html_url : '') || '';
   return {
     tagName,
     version: cleanVer,
     releaseName: String(raw.name || tagName),
     body: String(raw.body || ''),
     publishedAt: String(raw.published_at || raw.created_at || ''),
-    htmlUrl: String(raw.html_url || ''),
+    htmlUrl: safeHtmlUrl,
     prerelease: Boolean(raw.prerelease),
     source: 'github',
     apkAsset: selectApkReleaseAsset(raw.assets || []),
@@ -223,6 +246,7 @@ export function normalizeAiStudioManifestPayload(
   let resolvedUrl: string;
   try {
     const full = new URL(rawApkUrl, `${baseUrl}/`);
+    if (full.protocol !== 'https:') return null;
     if (versionCode > 0) {
       full.searchParams.set('v', String(versionCode));
     }
@@ -574,6 +598,15 @@ export async function triggerNativeOrBrowserApkUpdate(
   asset: GitHubReleaseAsset,
   versionTag: string
 ): Promise<{ started: boolean; mode: 'native_installer' | 'permission_settings' | 'browser_download'; message: string }> {
+  const safeDownloadUrl = sanitizeHttpsUrl(asset.browserDownloadUrl);
+  if (!safeDownloadUrl) {
+    return {
+      started: false,
+      mode: 'browser_download',
+      message: 'Blocked unsafe APK download URL. Only HTTPS URLs are allowed.',
+    };
+  }
+
   if (typeof window !== 'undefined') {
     const bridge = (window as any).AndroidBridge;
     if (
@@ -586,8 +619,8 @@ export async function triggerNativeOrBrowserApkUpdate(
         const fileName = asset.name || `SMB_SyncPro_${versionTag}.apk`;
         const raw = await invokeAndroidAsync(
           'downloadAndInstallApkUpdate',
-          [asset.browserDownloadUrl, fileName],
-          () => bridge.downloadAndInstallApkUpdate(asset.browserDownloadUrl, fileName),
+          [safeDownloadUrl, fileName],
+          () => bridge.downloadAndInstallApkUpdate(safeDownloadUrl, fileName),
           300000
         );
         const parsed = JSON.parse(raw || '{}');
@@ -622,7 +655,7 @@ export async function triggerNativeOrBrowserApkUpdate(
 
   // Browser / non-APK fallback: trigger direct APK download
   const link = document.createElement('a');
-  link.href = asset.browserDownloadUrl;
+  link.href = safeDownloadUrl;
   link.download = asset.name;
   link.rel = 'noopener noreferrer';
   document.body.appendChild(link);

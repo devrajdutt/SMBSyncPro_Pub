@@ -1512,6 +1512,9 @@ public final class NativeCore {
 
     public static String toSmbBackslashPath(String rawPath) {
         if (rawPath == null) return "";
+        if (rawPath.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("Invalid NUL byte in SMB path.");
+        }
         String normalized = rawPath.trim().replace('/', '\\');
         while (normalized.contains("\\\\")) {
             normalized = normalized.replace("\\\\", "\\");
@@ -1521,6 +1524,14 @@ public final class NativeCore {
         }
         while (normalized.endsWith("\\")) {
             normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        if (!normalized.isEmpty()) {
+            String[] segments = normalized.split("\\\\");
+            for (String seg : segments) {
+                if ("..".equals(seg)) {
+                    throw new IllegalArgumentException("Path traversal ('..') is not allowed in SMB paths.");
+                }
+            }
         }
         return normalized;
     }
@@ -1563,19 +1574,51 @@ public final class NativeCore {
         return "SMB error on \\\\" + host + ":" + port + "\\" + shareName + ": " + msg;
     }
 
+    public static boolean isAllowedLocalExternalFile(File candidate) {
+        if (candidate == null) return false;
+        try {
+            File extRoot = Environment.getExternalStorageDirectory();
+            if (extRoot == null) return false;
+            String rootCanon = extRoot.getCanonicalPath();
+            String fileCanon = candidate.getCanonicalPath();
+            if (!rootCanon.endsWith(File.separator)) {
+                rootCanon = rootCanon + File.separator;
+            }
+            return fileCanon.startsWith(rootCanon);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static boolean isBlockedPrivateContentUri(Uri uri) {
+        if (uri == null) return true;
+        String auth = uri.getAuthority();
+        if (auth == null || auth.trim().isEmpty()) return true;
+        String lowerAuth = auth.trim().toLowerCase(Locale.ROOT);
+        return lowerAuth.equals("com.smbsyncpro.backup.fileprovider")
+                || lowerAuth.startsWith("com.smbsyncpro.backup.");
+    }
+
     public static InputStream openNativeSourceStream(Context ctx, String sourceRef) throws Exception {
         if (sourceRef == null || sourceRef.trim().isEmpty()) {
             throw new Exception("Source file reference is empty.");
         }
         String trimmed = sourceRef.trim();
         if (trimmed.startsWith("content://")) {
-            InputStream in = ctx.getContentResolver().openInputStream(Uri.parse(trimmed));
+            Uri uri = Uri.parse(trimmed);
+            if (isBlockedPrivateContentUri(uri)) {
+                throw new SecurityException("Access to app-private content URIs is blocked.");
+            }
+            InputStream in = ctx.getContentResolver().openInputStream(uri);
             if (in == null) {
                 throw new Exception("Unable to open Android content stream for " + trimmed);
             }
             return in;
         }
         File f = new File(trimmed);
+        if (!isAllowedLocalExternalFile(f)) {
+            throw new SecurityException("Access outside shared device storage is blocked.");
+        }
         if (!f.exists() || !f.isFile()) {
             throw new Exception("Local file does not exist: " + trimmed);
         }
@@ -1607,6 +1650,11 @@ public final class NativeCore {
             String trimmed = sourceRef.trim();
             if (trimmed.startsWith("content://")) {
                 Uri uri = Uri.parse(trimmed);
+                if (isBlockedPrivateContentUri(uri)) {
+                    out.put("success", false);
+                    out.put("error", "Deleting app-private content URIs is blocked.");
+                    return out;
+                }
                 String underlyingPath = null;
                 Cursor cursor = null;
                 try {
@@ -1628,14 +1676,14 @@ public final class NativeCore {
                 if (rowsDeleted > 0) {
                     if (underlyingPath != null) {
                         File uf = new File(underlyingPath);
-                        if (uf.exists()) uf.delete();
+                        if (isAllowedLocalExternalFile(uf) && uf.exists()) uf.delete();
                     }
                     out.put("success", true);
                     return out;
                 }
                 if (underlyingPath != null) {
                     File uf = new File(underlyingPath);
-                    if (uf.exists() && uf.delete()) {
+                    if (isAllowedLocalExternalFile(uf) && uf.exists() && uf.delete()) {
                         cleanupMediaStorePath(ctx, underlyingPath);
                         out.put("success", true);
                         return out;
@@ -1649,6 +1697,11 @@ public final class NativeCore {
             }
 
             File f = new File(trimmed);
+            if (!isAllowedLocalExternalFile(f)) {
+                out.put("success", false);
+                out.put("error", "Deleting files outside shared device storage is blocked.");
+                return out;
+            }
             if (!f.exists() || f.delete()) {
                 cleanupMediaStorePath(ctx, f.getAbsolutePath());
                 out.put("success", true);
@@ -2891,7 +2944,7 @@ public final class NativeSyncRunner {
                     continue;
                 }
 
-                if (wifiOnly && !NativeCore.isWifiTrustedForBackground(ctx, settings)) {
+                if ((wifiOnly || NativeCore.isWifiConnected(ctx)) && !NativeCore.isWifiTrustedForBackground(ctx, settings)) {
                     long runAt = System.currentTimeMillis();
                     String msg = "Paused: Current Wi-Fi network is not on your trusted Wi-Fi list (will retry in 15 min).";
                     job.put("lastRunTime", runAt);
@@ -3554,6 +3607,7 @@ public class MainActivity extends Activity {
     private String mPendingBackupContent;
     private PowerManager.WakeLock mWakeLock;
     private final Map<String, File> mStagingFiles = new ConcurrentHashMap<String, File>();
+    private final Map<String, Long> mStagingMaxBytes = new ConcurrentHashMap<String, Long>();
     private final ExecutorService mPersistExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService mScanExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService mAsyncExecutor = Executors.newCachedThreadPool();
@@ -4301,18 +4355,7 @@ public class MainActivity extends Activity {
     }
 
     private String toSmbBackslashPath(String rawPath) {
-        if (rawPath == null) return "";
-        String normalized = rawPath.trim().replace('/', '\\');
-        while (normalized.contains("\\\\")) {
-            normalized = normalized.replace("\\\\", "\\");
-        }
-        while (normalized.startsWith("\\")) {
-            normalized = normalized.substring(1);
-        }
-        while (normalized.endsWith("\\")) {
-            normalized = normalized.substring(0, normalized.length() - 1);
-        }
-        return normalized;
+        return NativeCore.toSmbBackslashPath(rawPath);
     }
 
     private String toForwardSlashPath(String rawPath) {
@@ -4884,6 +4927,42 @@ public class MainActivity extends Activity {
             }
         }
 
+        private void validateSafeHttpsUpdateUrl(String rawUrl) throws Exception {
+            if (rawUrl == null || rawUrl.trim().isEmpty()) {
+                throw new SecurityException("Update URL is empty.");
+            }
+            URL parsed = new URL(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(parsed.getProtocol())) {
+                throw new SecurityException("Only HTTPS update URLs are permitted.");
+            }
+            String host = parsed.getHost();
+            if (host == null || host.trim().isEmpty()) {
+                throw new SecurityException("Update URL is missing a valid hostname.");
+            }
+            String lowerHost = host.trim().toLowerCase(java.util.Locale.ROOT);
+            if ("localhost".equals(lowerHost) || lowerHost.endsWith(".localhost")) {
+                throw new SecurityException("Loopback update URLs are blocked.");
+            }
+            InetAddress[] addrs = InetAddress.getAllByName(host);
+            if (addrs == null || addrs.length == 0) {
+                throw new SecurityException("Could not resolve update hostname.");
+            }
+            for (InetAddress addr : addrs) {
+                byte[] b = addr.getAddress();
+                boolean isZero = (b.length == 4 && (b[0] & 0xFF) == 0);
+                boolean isUla = (b.length == 16 && (b[0] & 0xFE) == 0xFC);
+                if (addr.isLoopbackAddress()
+                        || addr.isAnyLocalAddress()
+                        || addr.isLinkLocalAddress()
+                        || addr.isSiteLocalAddress()
+                        || addr.isMulticastAddress()
+                        || isZero
+                        || isUla) {
+                    throw new SecurityException("Private, loopback, or link-local update targets are blocked.");
+                }
+            }
+        }
+
         @JavascriptInterface
         public String fetchUrlText(String targetUrl) {
             JSONObject out = new JSONObject();
@@ -4899,6 +4978,7 @@ public class MainActivity extends Activity {
                 String currentUrl = targetUrl.trim();
                 int status = 0;
                 for (int hop = 0; hop < 6; hop++) {
+                    validateSafeHttpsUpdateUrl(currentUrl);
                     URL url = new URL(currentUrl);
                     conn = (HttpURLConnection) url.openConnection();
                     conn.setInstanceFollowRedirects(false);
@@ -5013,6 +5093,7 @@ public class MainActivity extends Activity {
 
                 String currentUrl = apkUrl.trim();
                 for (int hop = 0; hop < 6; hop++) {
+                    validateSafeHttpsUpdateUrl(currentUrl);
                     URL url = new URL(currentUrl);
                     conn = (HttpURLConnection) url.openConnection();
                     conn.setInstanceFollowRedirects(false);
@@ -5597,13 +5678,31 @@ public class MainActivity extends Activity {
         public String smbBeginUpload(String uploadId, long expectedSize) {
             JSONObject out = new JSONObject();
             try {
+                if (uploadId == null || uploadId.trim().isEmpty()) {
+                    out.put("success", false);
+                    out.put("error", "Upload ID is empty.");
+                    return out.toString();
+                }
+                long maxAllowed = 2L * 1024L * 1024L * 1024L;
+                if (expectedSize < 0 || expectedSize > maxAllowed) {
+                    out.put("success", false);
+                    out.put("error", "Upload exceeds maximum allowed size (2 GB).");
+                    return out.toString();
+                }
                 File stageDir = new File(getCacheDir(), "smb_stage");
                 if (!stageDir.exists()) stageDir.mkdirs();
                 String safeId = uploadId.replaceAll("[^a-zA-Z0-9_-]", "_");
                 File stageFile = new File(stageDir, safeId + ".part");
+                String dirCanon = stageDir.getCanonicalPath();
+                if (!dirCanon.endsWith(File.separator)) dirCanon = dirCanon + File.separator;
+                if (!stageFile.getCanonicalPath().startsWith(dirCanon)) {
+                    throw new SecurityException("Staging file path escaped staging directory.");
+                }
                 if (stageFile.exists()) stageFile.delete();
                 stageFile.createNewFile();
+                long capBytes = expectedSize > 0 ? Math.min(maxAllowed, expectedSize + (1024L * 1024L)) : maxAllowed;
                 mStagingFiles.put(uploadId, stageFile);
+                mStagingMaxBytes.put(uploadId, capBytes);
                 out.put("success", true);
             } catch (Exception e) {
                 try {
@@ -5626,6 +5725,13 @@ public class MainActivity extends Activity {
                 }
                 if (base64Chunk != null && !base64Chunk.isEmpty()) {
                     byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+                    Long maxObj = mStagingMaxBytes.get(uploadId);
+                    long maxBytes = maxObj != null ? maxObj.longValue() : (2L * 1024L * 1024L * 1024L);
+                    if (stageFile.length() + bytes.length > maxBytes) {
+                        out.put("success", false);
+                        out.put("error", "Staged upload exceeded allowed byte limit.");
+                        return out.toString();
+                    }
                     try (FileOutputStream fos = new FileOutputStream(stageFile, true)) {
                         fos.write(bytes);
                     }
@@ -5643,6 +5749,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void smbCancelUpload(String uploadId) {
+            mStagingMaxBytes.remove(uploadId);
             File stageFile = mStagingFiles.remove(uploadId);
             if (stageFile != null && stageFile.exists()) {
                 try { stageFile.delete(); } catch (Exception ignored) {}
@@ -5652,6 +5759,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String smbCommitUpload(String uploadId, String driveJson, String remoteRelPath, String expectedSha256) {
             JSONObject out = new JSONObject();
+            mStagingMaxBytes.remove(uploadId);
             File stageFile = mStagingFiles.remove(uploadId);
             String host = "";
             int port = 445;
@@ -7817,7 +7925,7 @@ public class MainActivity extends Activity {
                             }
                             smsSavedPath = outTxt.getAbsolutePath();
                         }
-                        warnings.put("Android only lets the active Default SMS app inject SMS directly into the Messages database; saved all " + smsSavedCount + " messages as a readable archive in " + (smsSavedPath.isEmpty() ? "Downloads" : smsSavedPath) + ".");
+                        warnings.put("Android only lets the active Default SMS app inject SMS directly into the Messages database; saved all " + smsSavedCount + " messages as an unencrypted readable text file in " + (smsSavedPath.isEmpty() ? "Downloads" : smsSavedPath) + ". Delete it when finished.");
                     }
                 }
 
@@ -7929,7 +8037,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPermissionRequest(PermissionRequest request) {
-                request.grant(request.getResources());
+                request.deny();
             }
 
             @Override
@@ -8047,6 +8155,10 @@ public class MainActivity extends Activity {
             return interceptNativeThumbnail(uri);
         }
 
+        if (path.indexOf('\0') >= 0 || path.contains("\\") || path.contains("..")) {
+            return new WebResourceResponse("text/plain", "UTF-8", 400, "Bad Request", new HashMap<String, String>(), new ByteArrayInputStream(new byte[0]));
+        }
+
         try {
             InputStream is = getAssets().open(path);
             String mimeType = "text/plain";
@@ -8074,9 +8186,6 @@ public class MainActivity extends Activity {
             }
 
             Map<String, String> headers = new HashMap<String, String>();
-            headers.put("Access-Control-Allow-Origin", "*");
-            headers.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-            headers.put("Access-Control-Allow-Headers", "*");
             headers.put("Cache-Control", "no-cache");
 
             return new WebResourceResponse(mimeType, "UTF-8", 200, "OK", headers, is);
@@ -8085,7 +8194,7 @@ public class MainActivity extends Activity {
             try {
                 InputStream is = getAssets().open("index.html");
                 Map<String, String> headers = new HashMap<String, String>();
-                headers.put("Access-Control-Allow-Origin", "*");
+                headers.put("Cache-Control", "no-cache");
                 return new WebResourceResponse("text/html", "UTF-8", 200, "OK", headers, is);
             } catch (Exception ignored) {
                 return null;
@@ -8095,14 +8204,12 @@ public class MainActivity extends Activity {
 
     private WebResourceResponse buildThumbNotFound() {
         Map<String, String> headers = new HashMap<String, String>();
-        headers.put("Access-Control-Allow-Origin", "*");
         headers.put("Cache-Control", "no-store");
         return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", headers, new ByteArrayInputStream(new byte[0]));
     }
 
     private WebResourceResponse buildThumbOk(byte[] jpegBytes) {
         Map<String, String> headers = new HashMap<String, String>();
-        headers.put("Access-Control-Allow-Origin", "*");
         headers.put("Cache-Control", "private, max-age=86400");
         return new WebResourceResponse("image/jpeg", "binary", 200, "OK", headers, new ByteArrayInputStream(jpegBytes));
     }
